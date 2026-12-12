@@ -225,10 +225,17 @@ func requireLandrun(t *testing.T) string {
 	if err != nil {
 		t.Skip("landrun not installed")
 	}
-	if err := RequireLandlock(); err != nil {
-		t.Skip(err)
-	}
+	requireLandlock(t)
 	return path
+}
+
+// requireLandlock fails, never skips: on a kernel below MinLandlockABI the
+// sandbox tests would not run, and a sandbox regression would pass unnoticed.
+func requireLandlock(t *testing.T) {
+	t.Helper()
+	if err := RequireLandlock(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // contractJSON is a detector App with every field set, as json.Marshal writes
@@ -281,12 +288,7 @@ func TestContract(t *testing.T) {
 // bind-restricted; the app's own plan is. The rule confines the running app,
 // not its owner.
 func TestAsAppBindsFreely(t *testing.T) {
-	if err := RequireLandlock(); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
-		}
-		t.Skip(err)
-	}
+	requireLandlock(t)
 	dir := appDir(t, map[string]string{".env": "REVERSE_BIN_COMMAND=./srv\n"})
 	for command, wantBinds := range map[string]bool{"": true, "sh": false} {
 		var cmd []string
@@ -304,12 +306,7 @@ func TestAsAppBindsFreely(t *testing.T) {
 }
 
 func TestPlanInvariants(t *testing.T) {
-	if err := RequireLandlock(); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err) // these guards must run in CI
-		}
-		t.Skip(err)
-	}
+	requireLandlock(t)
 	entries := map[string]map[string]string{
 		"explicit": {".env": "REVERSE_BIN_COMMAND=./srv\n"},
 		"deno":     {"main.ts": ""},
