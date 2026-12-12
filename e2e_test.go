@@ -93,7 +93,7 @@ func TestKindsServeHTTP(t *testing.T) {
 	}
 	for name, files := range map[string]map[string]string{
 		"explicit": {".env": "REVERSE_BIN_COMMAND=exec python3 -m http.server \"$REVERSE_BIN_PORT\" --bind \"$REVERSE_BIN_HOST\"\n", "data/.keep": ""},
-		"deno":     {"main.ts": "export default { fetch: () => new Response('ok') };\n", "data/.keep": ""},
+		"deno":     {"main.ts": "export default { fetch: (r) => new Response(r.url) };\n", "data/.keep": ""},
 		"static": {
 			"index.html": "<h1>ok</h1>\n", ".env": "SECRET=x\n", ".git/config": "", "sub/.hidden": "",
 			".well-known/security.txt": "ok\n",
@@ -178,8 +178,17 @@ func TestKindsServeHTTP(t *testing.T) {
 				}
 			}
 			if name == "deno" {
-				if !strings.HasPrefix(a.ReverseProxyTo, "unix/"+dir+"/") {
-					t.Errorf("deno dials %s, want a socket in its app dir", a.ReverseProxyTo)
+				// Apps build links and auth origins from req.url, so deno
+				// must hand them an http URL: on a unix socket it gives
+				// http+unix://, whose origin is "null".
+				resp, err := client.Get("http://app/x?y=1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if string(body) != "http://app/x?y=1" {
+					t.Errorf("deno app saw req.url %q, want http://app/x?y=1", body)
 				}
 				return // deno serve --watch ignores SIGTERM; reverse_bin SIGKILLs it after its grace
 			}
