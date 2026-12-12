@@ -122,6 +122,11 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	if err != nil {
 		return App{}, err
 	}
+	// The detector decides where deno serve listens; an app's own address
+	// would make Caddy dial one deno does not listen on.
+	if _, ok := env[denoServeAddress]; ok && k == denoApp {
+		return App{}, fmt.Errorf("%s is set by reverse-bin; use %s, or %s for TCP", denoServeAddress, KeySocketPath, KeyReverseBinPort)
+	}
 	var socketDir string
 	var fallback []string // the app's own command
 	switch {
@@ -142,13 +147,17 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 			return App{}, err
 		}
 		fallback = []string{"sh", "-c", staticServer, "sh", config}
-	case unix:
-		if k == denoApp {
-			return App{}, fmt.Errorf("main.ts does not support %s", KeySocketPath)
+	case unix || k == denoApp && !hasHost && !hasPort:
+		if !unix {
+			rel = filepath.Join("data", "run", "reverse-bin.sock")
+			env[KeySocketPath] = rel
 		}
 		path, err := appSocket(appDir, rel)
 		if err != nil {
 			return App{}, err
+		}
+		if k == denoApp {
+			env[denoServeAddress] = "unix:" + path
 		}
 		a.ReverseProxyTo = "unix/" + path
 		// Removed inside the launched command: after reverse-bin's
@@ -237,6 +246,10 @@ func wrapPIDNamespace(unshare string, command []string) []string {
 	return append(wrapped, command...)
 }
 
+// denoServeAddress is where deno serve listens when given no --host or --port
+// (Deno 2.3+): "unix:PATH" puts a deno app on a socket.
+const denoServeAddress = "DENO_SERVE_ADDRESS"
+
 // staticServer runs Caddy with the JSON config in $1 on stdin, so no config
 // file is written. Expansion results in a here-document are not expanded again.
 const staticServer = "exec reverse-bin-caddy run --config - <<EOF\n$1\nEOF"
@@ -272,6 +285,9 @@ func staticConfig(listen, root string) (string, error) {
 }
 
 func kindCommand(k kind, env map[string]string) []string {
+	if k == denoApp && env[denoServeAddress] != "" {
+		return []string{"deno", "serve", "--watch", "--allow-all", "main.ts"}
+	}
 	if k == denoApp {
 		return []string{"deno", "serve", "--watch", "--allow-all", "--host", env[KeyReverseBinHost], "--port", env[KeyReverseBinPort], "main.ts"}
 	}
