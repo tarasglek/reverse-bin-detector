@@ -72,8 +72,8 @@ func TestKinds(t *testing.T) {
 	}{
 		"explicit beats all":            {map[string]string{".env": "REVERSE_BIN_COMMAND=./run\n", "main.ts": ""}, []string{"sh", "-c", "./run"}},
 		"deno beats static":             {map[string]string{"main.ts": "", "index.html": ""}, []string{"deno", "serve", "--watch", "--allow-all", "--host", "127.0.0.1", "--port", "", "main.ts"}},
-		"main.py is not an entry point": {map[string]string{"main.py*": "", "index.html": ""}, []string{"reverse-bin-caddy", "file-server", "--listen", "", "--root", "."}},
-		"dist":                          {map[string]string{"dist/index.html": ""}, []string{"reverse-bin-caddy", "file-server", "--listen", "", "--root", "dist"}},
+		"main.py is not an entry point": {map[string]string{"main.py*": "", "index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
+		"dist":                          {map[string]string{"dist/index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
 	} {
 		a, err := planOf(t, appDir(t, tc.files))
 		if err != nil {
@@ -118,7 +118,7 @@ func TestTransport(t *testing.T) {
 		t.Fatalf("socket directory not created private (0700): %v %v", st.Mode(), err)
 	}
 	a, err = planOf(t, appDir(t, map[string]string{"index.html": ""}))
-	if err != nil || !strings.HasPrefix(a.ReverseProxyTo, "unix/"+staticRoot+"/app-") || !strings.HasSuffix(a.ReverseProxyTo, "/reverse-bin.sock") || a.Executable[3] != "unix/"+a.ReverseProxyTo[5:] {
+	if err != nil || !strings.HasPrefix(a.ReverseProxyTo, "unix/"+staticRoot+"/app-") || !strings.HasSuffix(a.ReverseProxyTo, "/reverse-bin.sock") || !strings.Contains(a.Executable[4], `"listen":["unix/`+a.ReverseProxyTo[5:]+`"]`) {
 		t.Fatalf("static: %q executable %q err %v", a.ReverseProxyTo, a.Executable, err)
 	}
 	for name, env := range map[string]string{
@@ -562,6 +562,27 @@ func TestPlanRefusesSymlinksOutOfApp(t *testing.T) {
 		_, err := planOf(t, dir)
 		if link == "" && err != nil || link != "" && (err == nil || !strings.Contains(err.Error(), "escapes from parent")) {
 			t.Errorf("%s: err = %v, want os.Root escape refusal: %v", name, err, link != "")
+		}
+	}
+}
+
+// TestStaticConfig pins the static server's config, Caddy's file-server
+// command plus one route: paths with a dot segment (.env, .git/, sops files
+// under a dot dir) answer 404, except /.well-known/. TestKindsServeHTTP
+// proves it against the real Caddy.
+func TestStaticConfig(t *testing.T) {
+	for root, files := range map[string]map[string]string{".": {"index.html": ""}, "dist": {"dist/index.html": ""}} {
+		a, err := planOf(t, appDir(t, files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// json.Marshal sorts keys; durations are nanoseconds, as Caddy reads them.
+		want := `{"admin":{"config":{"persist":false},"disabled":true},"apps":{"http":{"servers":{"static":{` +
+			`"idle_timeout":30000000000,"listen":["unix/` + a.ReverseProxyTo[5:] + `"],"max_header_bytes":10240,"read_header_timeout":10000000000,"routes":[` +
+			`{"handle":[{"handler":"static_response","status_code":404}],"match":[{"not":[{"path":["/.well-known/*"]}],"path_regexp":{"pattern":"(^|/)\\."}}],"terminal":true},` +
+			`{"handle":[{"encodings":{"gzip":{},"zstd":{}},"handler":"encode","prefer":["zstd","gzip"]},{"handler":"file_server","root":"` + root + `"}]}]}}}}}`
+		if got := a.Executable[4]; got != want {
+			t.Errorf("root %s config:\n%s\nwant\n%s", root, got, want)
 		}
 	}
 }
