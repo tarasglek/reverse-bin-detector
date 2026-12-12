@@ -77,7 +77,9 @@ func TestSystemDirs(t *testing.T) {
 }
 
 // TestBroadDirs pins the parents never granted for an /etc symlink target;
-// TestEtcSymlinkGrants proves the refusal for each one it can reach.
+// TestEtcSymlinkGrants proves the refusal for each one it can reach. "/"
+// cannot be reached there: the app dir is always under it, so the app-dir
+// guard refuses it first.
 func TestBroadDirs(t *testing.T) {
 	if want := []string{"/", "/run", "/var", "/tmp", "/home", "/root"}; !slices.Equal(broadDirs, want) {
 		t.Fatalf("broadDirs = %q, want %q", broadDirs, want)
@@ -119,7 +121,6 @@ func TestEtcSymlinkGrants(t *testing.T) {
 		{name: "broken symlink adds nothing", link: filepath.Join(targetDir, "missing")},
 		// appDir must not be under /tmp, or the app-dir guard would refuse it first.
 		{name: "broad parent refused", appDir: "/apps/demo", link: tmpFile.Name()},
-		{name: "root refused", appDir: "/apps/demo", link: "/usr"},
 		{name: "/run refused", appDir: "/apps/demo", link: entryIn("/run")},
 		{name: "/var refused", appDir: "/apps/demo", link: entryIn("/var")},
 		{name: "/home refused", appDir: "/apps/demo", link: entryIn("/home")},
@@ -139,17 +140,21 @@ func TestEtcSymlinkGrants(t *testing.T) {
 			} else if err := os.Symlink(tt.link, resolv); err != nil {
 				t.Fatal(err)
 			}
-			p := mustRuntimePolicy(t, app, tt.static, "", etcDir)
-			if got := extraGrants(p.readOnly, "/etc", "/sys"); !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("runtime extra read-only grants = %#v, want %#v", got, tt.want)
+			// The resolver dir, if any, is read-only and a unix connect target;
+			// every other grant is the plain app's.
+			want := Policy{
+				readOnlyExec: append(hostDirs(systemDirs...), "/proc", "/sys/fs/cgroup", app),
+				readOnly:     []string{"/etc"},
+				readWrite:    []string{"/dev"},
 			}
-			// The resolver dir is read-only: nothing beyond /dev is writable.
-			if !slices.Equal(p.readWrite, []string{"/dev"}) {
-				t.Fatalf("readWrite = %#v, want only /dev", p.readWrite)
+			if !tt.static {
+				want.readOnly = append(want.readOnly, "/sys")
+				want.readOnly = append(want.readOnly, tt.want...)
+				want.unix = append([]string{app}, tt.want...)
+				want.unrestrictedNetwork = true
 			}
-			// Unix connects: the app's own sockets and the resolver's, nothing else.
-			if wantUnix := append([]string{app}, tt.want...); !tt.static && !reflect.DeepEqual(p.unix, wantUnix) {
-				t.Fatalf("unix grants = %#v, want %#v", p.unix, wantUnix)
+			if p := mustRuntimePolicy(t, app, tt.static, "", etcDir); !reflect.DeepEqual(p, want) {
+				t.Fatalf("policy = %#v, want %#v", p, want)
 			}
 		})
 	}
@@ -211,17 +216,6 @@ func TestLandrunArgs(t *testing.T) {
 	p.unrestrictedNetwork, p.bindTCP = false, nil
 	assertNotContains(t, landrunArgs(p), "--unrestricted-network")
 	assertNotContains(t, landrunArgs(p), "--bind-tcp")
-}
-
-// extraGrants returns values not in the baseline, preserving order.
-func extraGrants(values []string, baseline ...string) []string {
-	var extra []string
-	for _, value := range values {
-		if !slices.Contains(baseline, value) {
-			extra = append(extra, value)
-		}
-	}
-	return extra
 }
 
 func assertContains(t *testing.T, values []string, want string) {

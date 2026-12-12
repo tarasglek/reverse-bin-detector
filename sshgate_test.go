@@ -23,6 +23,10 @@ func appsRoot(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// self -> . names the apps root itself, which must not be an app.
+	if err := os.Symlink(".", filepath.Join(root, "self")); err != nil {
+		t.Fatal(err)
+	}
 	outside := t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
 		t.Fatal(err)
@@ -88,6 +92,7 @@ func TestParseRejects(t *testing.T) {
 		"missing app":         {"rb-ssh", "nope"},
 		"not a directory":     {"rb-ssh", "file"},
 		"symlink outside":     {"rb-ssh", "escape"},
+		"symlink to root":     {"rb-ssh", "self"},
 	} {
 		if got, err := Parse(argv, envOf(nil), root); err == nil {
 			t.Errorf("%s: Parse(%q) = %#v, want error", name, argv, got)
