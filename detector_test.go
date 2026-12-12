@@ -71,8 +71,7 @@ func TestKinds(t *testing.T) {
 		want  []string // "" entries are not compared (ports, socket paths)
 	}{
 		"explicit beats all":            {map[string]string{".env": "REVERSE_BIN_COMMAND=./run\n", "main.ts": ""}, []string{"sh", "-c", "./run"}},
-		"deno beats static":             {map[string]string{"main.ts": "", "index.html": ""}, []string{"sh", "-c", `rm -f -- "$SOCKET_PATH" && exec "$@"`, "sh", "deno", "serve", "--watch", "--allow-all", "main.ts"}},
-		"deno on TCP":                   {map[string]string{"main.ts": "", ".env": "REVERSE_BIN_PORT=9001\n"}, []string{"deno", "serve", "--watch", "--allow-all", "--host", "127.0.0.1", "--port", "9001", "main.ts"}},
+		"deno beats static":             {map[string]string{"main.ts": "", "index.html": ""}, []string{"deno", "serve", "--watch", "--allow-all", "--host", "127.0.0.1", "--port", "", "main.ts"}},
 		"main.py is not an entry point": {map[string]string{"main.py*": "", "index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
 		"dist":                          {map[string]string{"dist/index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
 	} {
@@ -95,28 +94,15 @@ func TestKinds(t *testing.T) {
 	}
 }
 
-// TestTransport pins the address handling: TCP with a free port in
-// REVERSE_BIN_PORT unless the app sets it, a SOCKET_PATH app with its
-// directory created and its stale socket removed inside the command, deno
-// apps on a socket in data/run unless they set a TCP host or port, static
+// TestTransport pins the address handling, as in v0.1.22: TCP with a free
+// port in REVERSE_BIN_PORT unless the app sets it, a SOCKET_PATH app with its
+// directory created and its stale socket removed inside the command, static
 // apps on a managed socket.
 func TestTransport(t *testing.T) {
-	a, err := planOf(t, appDir(t, map[string]string{".env": "REVERSE_BIN_COMMAND=./srv\n"}))
+	a, err := planOf(t, appDir(t, map[string]string{"main.ts": ""}))
 	env := appEnv(a)
 	if _, port, _ := net.SplitHostPort(a.ReverseProxyTo); err != nil || env["REVERSE_BIN_PORT"] != port || env["REVERSE_BIN_HOST"] != "127.0.0.1" || port == "" {
 		t.Fatalf("default TCP: %q env %v err %v", a.ReverseProxyTo, env, err)
-	}
-	// deno serve listens where DENO_SERVE_ADDRESS says: no port to race for.
-	for rel, envFile := range map[string]string{"data/run/reverse-bin.sock": "", "data/d.sock": "SOCKET_PATH=data/d.sock\n"} {
-		dir := appDir(t, map[string]string{"main.ts": "", ".env": envFile})
-		a, err = planOf(t, dir)
-		env, sock := appEnv(a), filepath.Join(dir, rel)
-		if err != nil || a.ReverseProxyTo != "unix/"+sock || env["DENO_SERVE_ADDRESS"] != "unix:"+sock || env["SOCKET_PATH"] != rel || env["REVERSE_BIN_PORT"] != "" || env["REVERSE_BIN_HOST"] != "" {
-			t.Fatalf("deno socket %s: %q env %v err %v", rel, a.ReverseProxyTo, env, err)
-		}
-		if st, err := os.Stat(filepath.Dir(sock)); err != nil || st.Mode().Perm() != 0o700 {
-			t.Fatalf("deno socket directory not created private (0700): %v", err)
-		}
 	}
 	a, _ = planOf(t, appDir(t, map[string]string{"main.ts": "", ".env": "REVERSE_BIN_PORT=9001\nREVERSE_BIN_HOST=0.0.0.0\n"}))
 	if a.ReverseProxyTo != "127.0.0.1:9001" || appEnv(a)["REVERSE_BIN_HOST"] != "0.0.0.0" {
@@ -138,8 +124,7 @@ func TestTransport(t *testing.T) {
 	for name, env := range map[string]string{
 		"socket outside app": "REVERSE_BIN_COMMAND=x\nSOCKET_PATH=../s.sock\n",
 		"socket and TCP":     "REVERSE_BIN_COMMAND=x\nSOCKET_PATH=s.sock\nREVERSE_BIN_PORT=1\n",
-		"deno serve address": "DENO_SERVE_ADDRESS=tcp:127.0.0.1:1\n",
-		"deno serve on TCP":  "DENO_SERVE_ADDRESS=unix:x.sock\nREVERSE_BIN_PORT=9001\n",
+		"deno on a socket":   "SOCKET_PATH=s.sock\n",
 		"static on a socket": "SOCKET_PATH=s.sock\n",
 		"unknown key":        "REVERSE_BIN_COMMAND=x\nREVERSE_BIN_PROT=1\n",
 		"bad status":         "REVERSE_BIN_COMMAND=x\nREVERSE_BIN_HEALTH_STATUS=ok\n",
@@ -147,7 +132,7 @@ func TestTransport(t *testing.T) {
 	} {
 		files := map[string]string{".env": env}
 		switch name {
-		case "deno serve address", "deno serve on TCP":
+		case "deno on a socket":
 			files["main.ts"] = ""
 		case "static on a socket":
 			files["index.html"] = ""
@@ -411,7 +396,8 @@ func TestPlanInvariants(t *testing.T) {
 			t.Run(en+"/"+sn, func(t *testing.T) {
 				static := en == "static" || en == "dist"
 				wantErr := s.mustErr || en == "none" ||
-					static && (sn == "tcp" || sn == "socket" || strings.Contains(sn, "bind extra"))
+					static && (sn == "tcp" || sn == "socket" || strings.Contains(sn, "bind extra")) ||
+					en == "deno" && strings.HasPrefix(sn, "socket")
 				fs := maps.Clone(files)
 				fs[".env"] += s.env
 				dir := appDir(t, fs)

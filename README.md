@@ -12,10 +12,10 @@ reverse-bin-detector [--public-host=HOST] --as-app[-dev] APP_DIR -- CMD...  # ru
 | Kind | Detected by | Runs |
 |---|---|---|
 | explicit | `REVERSE_BIN_COMMAND` | `sh -c "$REVERSE_BIN_COMMAND"` |
-| deno | `main.ts` | `deno serve --watch --allow-all main.ts` on `data/run/reverse-bin.sock` (`DENO_SERVE_ADDRESS`) |
+| deno | `main.ts` | `deno serve --watch --allow-all --host $REVERSE_BIN_HOST --port $REVERSE_BIN_PORT main.ts` |
 | static | `index.html` or `dist/index.html` | `reverse-bin-caddy run`, a file server on `/run/reverse-bin/static-apps/app-<hash>/reverse-bin.sock`; dot paths (`.env`, `.git/`) answer 404, except `/.well-known/` |
 
-Apps listen on TCP: they get `REVERSE_BIN_HOST` and `REVERSE_BIN_PORT` (a free loopback port unless they set it). Deno apps listen on a unix socket unless they set either; `DENO_SERVE_ADDRESS` is the detector's. With `SOCKET_PATH` (relative, inside the app dir) an app listens on that unix socket instead. The detector creates a socket's directory, and the launched command removes a stale socket first.
+Apps listen on TCP: they get `REVERSE_BIN_HOST` and `REVERSE_BIN_PORT` (a free loopback port unless they set it). With `SOCKET_PATH` (relative, inside the app dir) an app listens on that unix socket instead. The detector creates a socket's directory, and the launched command removes a stale socket first. Deno apps stay on TCP: on a unix socket `deno serve` hands them `req.url` as `http+unix://…`, whose origin is `"null"`, which breaks links and auth.
 
 ## App configuration
 
@@ -25,7 +25,7 @@ The app's `.env`, or `secrets.enc.json` decrypted by sops (age key from `SOPS_AG
 |---|---|---|
 | `REVERSE_BIN_COMMAND` | Shell command instead of the detected kind | — |
 | `REVERSE_BIN_HOST`, `REVERSE_BIN_PORT` | TCP address to listen on | `127.0.0.1`, a free port |
-| `SOCKET_PATH` | Unix socket to listen on instead | TCP; deno: `data/run/reverse-bin.sock` |
+| `SOCKET_PATH` | Unix socket to listen on instead | TCP |
 | `REVERSE_BIN_HEALTH_PATH` | Readiness request path; empty: ready once it accepts a connection | `/` |
 | `REVERSE_BIN_HEALTH_METHOD` | Its method | `HEAD` |
 | `REVERSE_BIN_HEALTH_STATUS` | Status it must answer, `200` or `2xx` | any response |
