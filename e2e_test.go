@@ -18,22 +18,58 @@ import (
 	"time"
 )
 
-// buildBinary builds the detector as packaged, with test paths, and returns
-// it plus an rb-ssh symlink to it.
-func buildBinary(t *testing.T, appsRoot string) (bin, rbssh string) {
-	t.Helper()
-	requireLandrun(t)
-	dir := t.TempDir()
-	bin = filepath.Join(dir, "reverse-bin-detector")
-	ldflags := "-X main.staticRoot=" + t.TempDir() + " -X main.sshAppsRoot=" + appsRoot + " -X main.sshPath=" + os.Getenv("PATH")
-	if out, err := exec.Command("go", "build", "-ldflags", ldflags, "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+// TestMain lets this test binary stand in for the packaged detector, so the
+// e2e tests need no Go toolchain: CI cross-compiles the tests and runs them
+// on another kernel. Run as reverse-bin-detector or rb-ssh, it sets the vars
+// the package build sets with -ldflags -X from a linkvars file beside it,
+// then runs main.
+func TestMain(m *testing.M) {
+	if b := filepath.Base(os.Args[0]); b == "reverse-bin-detector" || b == "rb-ssh" {
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(os.Args[0]), "linkvars"))
+		if err != nil {
+			panic(err)
+		}
+		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath}
+		for line := range strings.Lines(string(data)) {
+			k, v, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+			*vars[k] = v
+		}
+		main()
+		os.Exit(0)
 	}
-	rbssh = filepath.Join(dir, "rb-ssh")
+	os.Exit(m.Run())
+}
+
+// linkDetector links this test binary as reverse-bin-detector and rb-ssh,
+// with vars as their -ldflags -X values (see TestMain).
+func linkDetector(t *testing.T, vars map[string]string) (bin, rbssh string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var linkvars strings.Builder
+	for k, v := range vars {
+		fmt.Fprintf(&linkvars, "%s=%s\n", k, v)
+	}
+	writeFile(t, filepath.Join(dir, "linkvars"), linkvars.String(), 0o644)
+	bin, rbssh = filepath.Join(dir, "reverse-bin-detector"), filepath.Join(dir, "rb-ssh")
+	if err := os.Symlink(exe, bin); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("reverse-bin-detector", rbssh); err != nil {
 		t.Fatal(err)
 	}
 	return bin, rbssh
+}
+
+// buildBinary returns the detector as packaged, with test paths, plus an
+// rb-ssh symlink to it.
+func buildBinary(t *testing.T, appsRoot string) (bin, rbssh string) {
+	t.Helper()
+	requireLandrun(t)
+	return linkDetector(t, map[string]string{"staticRoot": t.TempDir(), "sshAppsRoot": appsRoot, "sshPath": os.Getenv("PATH")})
 }
 
 // waitFor polls cond for up to 30s: servers and sandboxes start
@@ -255,10 +291,7 @@ func TestRBSSH(t *testing.T) {
 // TestVersion pins the --version format hosting's runtime check parses:
 // "VERSION COMMIT DATE", the version first.
 func TestVersion(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "d")
-	if out, err := exec.Command("go", "build", "-ldflags", "-X main.version=1.2.3", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	bin, _ := linkDetector(t, map[string]string{"version": "1.2.3"})
 	if out, err := exec.Command(bin, "--version").Output(); err != nil || string(out) != "1.2.3 unknown unknown\n" {
 		t.Fatalf("--version = %q, %v", out, err)
 	}
