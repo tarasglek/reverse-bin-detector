@@ -41,9 +41,8 @@ func main() {
 	} else {
 		err = run(ctx, os.Args[1:], os.Stdout)
 	}
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-		os.Exit(exitErr.ExitCode())
-	}
+	// --as-app and rb-ssh exec the command, so its exit status is never an
+	// error here; a failed sops is, and must be reported.
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
