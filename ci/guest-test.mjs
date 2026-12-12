@@ -1,18 +1,29 @@
 // Runs the cross-compiled tests (argv[2]/detector.test, landrun beside it) on
 // unkernel: Linux 7.3 with Landlock ABI 11 as a wasm VM, for hosts whose
-// kernel is older. The guest exit code is the result.
+// kernel is older. The guest exit code is the result; a skipped test fails
+// it unless listed in allowedSkips.
 import { createKernel, directBackend, fetchDistro, nodeFs } from 'unkernel';
 
 const vm = await createKernel({
   distro: await fetchDistro('debian'), memoryMiB: 1024, net: directBackend(),
 });
+// The guest has no deno or reverse-bin-caddy, which these subtests need.
+const allowedSkips = new Set([
+  'TestKindsServeHTTP/deno',
+  'TestKindsServeHTTP/static',
+  'TestKindsServeHTTP/explicit_on_a_stale_socket',
+]);
+
 // run runs script under sh as user (the image's default when undefined).
 async function run(user, script) {
   const { stdout, stderr, exitCode, signal } =
     await vm.exec('sh', ['-ec', script], { user });
   process.stdout.write(stdout);
   process.stderr.write(stderr);
-  return !signal && exitCode === 0;
+  const skips = [...stdout.matchAll(/^\s*--- SKIP: (\S+)/gm)].map((m) => m[1]);
+  const unexpected = skips.filter((name) => !allowedSkips.has(name));
+  if (unexpected.length) console.error(`unexpected skips: ${unexpected.join(' ')}`);
+  return !signal && exitCode === 0 && unexpected.length === 0;
 }
 try {
   await vm.mount('/work', nodeFs(process.argv[2]), { readOnly: true });
