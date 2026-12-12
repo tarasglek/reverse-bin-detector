@@ -178,6 +178,9 @@ func TestKindsServeHTTP(t *testing.T) {
 				}
 			}
 			if name == "deno" {
+				if !strings.HasPrefix(a.ReverseProxyTo, "unix/"+dir+"/") {
+					t.Errorf("deno dials %s, want a socket in its app dir", a.ReverseProxyTo)
+				}
 				return // deno serve --watch ignores SIGTERM; reverse_bin SIGKILLs it after its grace
 			}
 			// SIGTERM to the group, as reverse_bin stops apps: none of these
