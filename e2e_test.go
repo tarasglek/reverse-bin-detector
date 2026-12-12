@@ -308,7 +308,7 @@ print(bind(own) if own else "-", bind(0), bind(os.environ["OTHER"]), "out-ok")`
 		cmd := exec.Command(a.Executable[0], a.Executable[1:]...)
 		cmd.Dir, cmd.Env = a.WorkingDirectory, a.Envs
 		var stderr bytes.Buffer
-		cmd.Stderr = &stderr // landrun warns there about what this kernel cannot enforce
+		cmd.Stderr = &stderr // shown on failure
 		got, err := cmd.Output()
 		if strings.TrimSpace(string(got)) != want {
 			t.Errorf("%q: app printed %q (%v), want %q\n%s", extra, got, err, want, stderr.Bytes())
