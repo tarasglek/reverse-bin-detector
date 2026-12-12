@@ -30,10 +30,14 @@ var etcSymlinks = []string{"resolv.conf"}
 // /run/resolvconf and /run/NetworkManager are legitimate resolv.conf homes.
 var broadDirs = []string{"/", "/run", "/var", "/tmp", "/home", "/root"}
 
+// systemDirs are read and executed by every sandbox, where the host has them.
+var systemDirs = []string{"/bin", "/usr", "/lib", "/lib64"}
+
 // hostDirs keeps the system dirs this host has: landrun refuses a missing
-// path, and arm64 Debian has no /lib64.
+// path, and arm64 Debian has no /lib64. It copies dirs: DeleteFunc would
+// rewrite a caller's slice, such as systemDirs passed with "...".
 func hostDirs(dirs ...string) []string {
-	return slices.DeleteFunc(dirs, func(d string) bool {
+	return slices.DeleteFunc(slices.Clone(dirs), func(d string) bool {
 		_, err := os.Stat(d)
 		return err != nil
 	})
@@ -45,7 +49,7 @@ func hostDirs(dirs ...string) []string {
 // endpoints, or gpg.
 func SOPSPolicy(sopsPath, ageKeyFile string) Policy {
 	p := Policy{
-		readOnlyExec: append(hostDirs("/bin", "/usr", "/lib", "/lib64"), sopsPath),
+		readOnlyExec: append(hostDirs(systemDirs...), sopsPath),
 		readOnly:     []string{"/etc"},
 	}
 	if ageKeyFile != "" {
@@ -62,7 +66,7 @@ func RuntimePolicy(appDir string, static bool, socketDir string) (Policy, error)
 
 func runtimePolicy(appDir string, static bool, socketDir string, etcDir string) (Policy, error) {
 	p := Policy{
-		readOnlyExec: append(hostDirs("/bin", "/usr", "/lib", "/lib64"), "/proc", "/sys/fs/cgroup"),
+		readOnlyExec: append(hostDirs(systemDirs...), "/proc", "/sys/fs/cgroup"),
 		readOnly:     []string{"/etc"},
 		readWrite:    []string{"/dev"},
 	}

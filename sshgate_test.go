@@ -13,8 +13,9 @@ import (
 func appsRoot(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	// todo/data exists, so "todo/data" is refused for its slash, not as missing.
-	for _, app := range []string{"todo", "todo/data", "my-app.v2"} {
+	// todo/data and .ssh exist, so they are refused for the slash and the
+	// leading dot, not as missing.
+	for _, app := range []string{"todo", "todo/data", ".ssh", "my-app.v2"} {
 		if err := os.Mkdir(filepath.Join(root, app), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -73,6 +74,8 @@ func TestParseRejects(t *testing.T) {
 	root := appsRoot(t)
 	for name, argv := range map[string][]string{
 		"login shell":         {"-rb-ssh"},
+		"login shell with c":  {"-rb-ssh", "-c", "rb-ssh todo"},
+		"extra arg in c":      {"rb-ssh", "-c", "rb-ssh todo extra"},
 		"no app":              {"rb-ssh"},
 		"too many args":       {"rb-ssh", "todo", "extra"},
 		"client command in c": {"rb-ssh", "-c", "bash"},
@@ -136,15 +139,17 @@ func TestRunFixesPathAndAgeKey(t *testing.T) {
 	t.Setenv("PATH", "/client/bin")
 	t.Setenv("SOPS_AGE_KEY_FILE", "/client/key")
 	t.Setenv("SSH_ORIGINAL_COMMAND", "true")
+	for _, key := range passthroughEnv {
+		t.Setenv(key, "") // empty: not passed through (TestParseCommand)
+	}
 	cfg := Config{AppsRoot: root, Path: "/usr/bin:/bin", AgeKeyFile: "/keys/age.key"}
 	var got []string
 	err := Run(context.Background(), []string{"rb-ssh", "todo"}, cfg, func(_ context.Context, appDir string, command []string) error {
 		got = append([]string{appDir, os.Getenv("PATH"), os.Getenv("SOPS_AGE_KEY_FILE")}, command...)
 		return nil
 	})
-	// Terminal env passthrough may sit between them (TestParseCommand).
 	want := []string{filepath.Join(root, "todo"), "/usr/bin:/bin", "/keys/age.key", "sh", "-c", "true"}
-	if err != nil || len(got) < 6 || !slices.Equal(got[:3], want[:3]) || !slices.Equal(got[len(got)-3:], want[3:]) {
+	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("Run handed %q (err %v), want %q", got, err, want)
 	}
 }
