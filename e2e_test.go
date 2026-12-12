@@ -389,3 +389,19 @@ func TestRBSSHAgeKeyIsCompiledIn(t *testing.T) {
 		t.Fatalf("app saw key file %q (%v), want %q\n%s", out, err, compiled, stderr.Bytes())
 	}
 }
+
+// TestPlanReportsSOPSFailure: when sops fails, the detector says why and
+// exits 1; only --as-app passes on its command's own exit status.
+func TestPlanReportsSOPSFailure(t *testing.T) {
+	bin, _ := buildBinary(t, t.TempDir())
+	fake := t.TempDir()
+	writeFile(t, filepath.Join(fake, "sops"), "#!/bin/sh\necho 'no age key' >&2\nexit 128\n", 0o755)
+	cmd := exec.Command(bin, "--no-runtime-sandbox", appDir(t, map[string]string{"main.ts": "", "secrets.enc.json": "{}\n"}))
+	cmd.Env = append(os.Environ(), "PATH="+fake+":"+os.Getenv("PATH"))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if code := cmd.ProcessState.ExitCode(); err == nil || code != 1 || !strings.Contains(stderr.String(), "decrypt secrets.enc.json") || !strings.Contains(stderr.String(), "no age key") {
+		t.Fatalf("exit %d, stderr %q; want 1 and the sops error", code, stderr.String())
+	}
+}
