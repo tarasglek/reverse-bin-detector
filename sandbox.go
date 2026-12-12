@@ -179,6 +179,9 @@ func landrunArgs(p Policy) []string {
 // it only without --unrestricted-network.
 const MinLandlockABI = 11
 
+// landlockABI is a var so tests can stand in for an older kernel.
+var landlockABI = kernelLandlockABI
+
 // RequireLandlock fails below MinLandlockABI, so every plan that runs landrun
 // gets every restriction landrun applies.
 func RequireLandlock() error {

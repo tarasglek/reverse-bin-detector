@@ -13,18 +13,17 @@ import (
 	"time"
 )
 
+// TestSOPSPolicy pins the whole sops sandbox: system dirs, the binary and the
+// key read-only, nothing writable, no network, no sockets.
 func TestSOPSPolicy(t *testing.T) {
-	p := SOPSPolicy("/opt/sops", "/keys/age.txt")
-	assertContains(t, p.readOnlyExec, "/opt/sops")
-	assertContains(t, p.readOnly, "/keys/age.txt")
-	if p.unrestrictedNetwork || len(p.readWrite) > 0 || len(p.readWriteExec) > 0 {
-		t.Fatalf("SOPSPolicy grants network or writes: %#v", p)
+	system := hostDirs("/bin", "/usr", "/lib", "/lib64")
+	want := Policy{readOnlyExec: append(slices.Clone(system), "/opt/sops"), readOnly: []string{"/etc", "/keys/age.txt"}}
+	if got := SOPSPolicy("/opt/sops", "/keys/age.txt"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("SOPSPolicy = %#v, want %#v", got, want)
 	}
-	if len(p.unix) > 0 {
-		t.Fatalf("SOPSPolicy unix = %#v, want no socket", p.unix)
-	}
-	if got := SOPSPolicy("/opt/sops", ""); len(got.readOnly) != 1 {
-		t.Fatalf("readOnly without key = %#v, want only /etc", got.readOnly)
+	want.readOnly = []string{"/etc"}
+	if got := SOPSPolicy("/opt/sops", ""); !reflect.DeepEqual(got, want) {
+		t.Fatalf("SOPSPolicy without key = %#v, want %#v", got, want)
 	}
 }
 
@@ -38,42 +37,42 @@ func TestRuntimePolicyRejectsSymlinkedData(t *testing.T) {
 	}
 }
 
+// TestRuntimePolicy pins every grant of an app and a static app sandbox, so
+// an extra grant fails as surely as a missing one.
 func TestRuntimePolicy(t *testing.T) {
 	appDir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(appDir, "data"), 0o755); err != nil {
+	data := filepath.Join(appDir, "data")
+	if err := os.Mkdir(data, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	p := mustRuntimePolicy(t, appDir, false, "/run/sock", "/etc")
-	for _, want := range []string{"/bin", "/usr", "/lib", "/proc", "/sys/fs/cgroup", appDir} {
-		assertContains(t, p.readOnlyExec, want)
-	}
-	// Invariant: /lib64 is granted exactly when this host has it.
-	if _, err := os.Stat("/lib64"); err == nil {
-		assertContains(t, p.readOnlyExec, "/lib64")
-	} else {
-		assertNotContains(t, p.readOnlyExec, "/lib64")
-	}
-	for _, want := range []string{"/etc", "/sys"} {
-		assertContains(t, p.readOnly, want)
-	}
-	for _, want := range []string{"/dev", "/run/sock"} {
-		assertContains(t, p.readWrite, want)
-	}
-	assertContains(t, p.readWriteExec, filepath.Join(appDir, "data"))
-	assertNotContains(t, p.readWrite, filepath.Join(appDir, "data"))
-	if !p.unrestrictedNetwork {
-		t.Fatal("unrestrictedNetwork = false, want true")
-	}
+	// A regular resolv.conf: no resolver grants (TestEtcSymlinkGrants).
+	etcDir := t.TempDir()
+	writeSandboxTestFile(t, filepath.Join(etcDir, "resolv.conf"), "nameserver 127.0.0.53\n")
+	system := append(hostDirs("/bin", "/usr", "/lib", "/lib64"), "/proc", "/sys/fs/cgroup", appDir)
 
-	static := mustRuntimePolicy(t, appDir, true, "/run/sock", "/etc")
-	assertNotContains(t, static.readOnly, "/sys")
-	assertNotContains(t, static.readWrite, filepath.Join(appDir, "data"))
-	assertNotContains(t, static.readWriteExec, filepath.Join(appDir, "data"))
-	if static.unrestrictedNetwork {
-		t.Fatal("static unrestrictedNetwork = true, want false")
+	want := Policy{
+		readOnlyExec:        system,
+		readWriteExec:       []string{data},
+		readOnly:            []string{"/etc", "/sys"},
+		readWrite:           []string{"/dev", "/run/sock"},
+		unix:                []string{appDir},
+		unrestrictedNetwork: true,
 	}
-	if len(static.unix) > 0 {
-		t.Fatalf("static unix = %#v, want no socket", static.unix)
+	if got := mustRuntimePolicy(t, appDir, false, "/run/sock", etcDir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("app policy = %#v, want %#v", got, want)
+	}
+	// Static: no data/, /sys, sockets or network.
+	want = Policy{readOnlyExec: system, readOnly: []string{"/etc"}, readWrite: []string{"/dev", "/run/sock"}}
+	if got := mustRuntimePolicy(t, appDir, true, "/run/sock", etcDir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("static policy = %#v, want %#v", got, want)
+	}
+}
+
+// TestBroadDirs pins the parents never granted for an /etc symlink target;
+// TestEtcSymlinkGrants proves the refusal for /tmp.
+func TestBroadDirs(t *testing.T) {
+	for _, dir := range []string{"/", "/run", "/var", "/tmp", "/home", "/root"} {
+		assertContains(t, broadDirs, dir)
 	}
 }
 
@@ -417,5 +416,38 @@ func TestHostDirs(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "lib64")
 	if got := hostDirs("/usr", missing); !slices.Equal(got, []string{"/usr"}) {
 		t.Fatalf("hostDirs = %q, want [/usr]", got)
+	}
+}
+
+// TestLandrunAppCannotReadOtherApp runs RuntimePolicy under landrun: an app
+// reads its own files but neither a sibling app's nor their common parent.
+func TestLandrunAppCannotReadOtherApp(t *testing.T) {
+	requireLandrun(t)
+	root := t.TempDir()
+	self, other := filepath.Join(root, "self"), filepath.Join(root, "other")
+	for _, dir := range []string{self, other} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeSandboxTestFile(t, filepath.Join(dir, ".env"), "SECRET=x\n")
+	}
+	p, err := RuntimePolicy(self, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "cat " + self + "/.env >/dev/null && echo own; " +
+		"cat " + other + "/.env >/dev/null 2>&1 || echo other-denied; " +
+		"ls " + root + " >/dev/null 2>&1 || echo parent-denied"
+	argv := Command(p, nil, []string{"/bin/sh", "-c", script})
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("landrun failed: %v\n%s", err, stderr.Bytes())
+	}
+	if got, want := string(out), "own\nother-denied\nparent-denied\n"; got != want {
+		t.Fatalf("output = %q, want %q", got, want)
 	}
 }
