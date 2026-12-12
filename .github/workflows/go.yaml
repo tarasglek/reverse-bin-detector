@@ -27,13 +27,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: make landrun
-      # Ubuntu's AppArmor blocks the unprivileged user namespaces unshare needs.
-      - run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - run: make check
+      # The runner's kernel is below Landlock ABI 11: the tests run in
+      # unkernel, which needs JSPI (Node >= 24.20).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+      - run: make ci
 
   lint:
     runs-on: ubuntu-latest
