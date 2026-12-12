@@ -44,8 +44,14 @@ func TestRuntimePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := mustRuntimePolicy(t, appDir, false, "/run/sock", "/etc")
-	for _, want := range []string{"/bin", "/usr", "/lib", "/lib64", "/proc", "/sys/fs/cgroup", appDir} {
+	for _, want := range []string{"/bin", "/usr", "/lib", "/proc", "/sys/fs/cgroup", appDir} {
 		assertContains(t, p.readOnlyExec, want)
+	}
+	// Invariant: /lib64 is granted exactly when this host has it.
+	if _, err := os.Stat("/lib64"); err == nil {
+		assertContains(t, p.readOnlyExec, "/lib64")
+	} else {
+		assertNotContains(t, p.readOnlyExec, "/lib64")
 	}
 	for _, want := range []string{"/etc", "/sys"} {
 		assertContains(t, p.readOnly, want)
@@ -295,7 +301,7 @@ func TestLandrunRuntimePolicySurvivesResolvConfReplacement(t *testing.T) {
 func TestLandrunCommand(t *testing.T) {
 	requireLandrun(t)
 	outside := filepath.Join(t.TempDir(), "escape")
-	p := Policy{readOnlyExec: []string{"/bin", "/usr", "/lib", "/lib64"}}
+	p := Policy{readOnlyExec: hostDirs("/bin", "/usr", "/lib", "/lib64")}
 	script := `printf '%s %s' "$1" "$SECRET"; touch "$2" || true`
 	argv := Command(p, []string{"SECRET"}, []string{"/bin/sh", "-c", script, "sh", "--rw", outside})
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -402,5 +408,14 @@ func TestLandrunUnixConnectsStayInAppDir(t *testing.T) {
 		if got := cmd.ProcessState.ExitCode(); got != want {
 			t.Errorf("connect %s: exit %d, want %d\n%s", path, got, want, out)
 		}
+	}
+}
+
+// TestHostDirs checks missing system dirs are dropped, since landrun refuses
+// a missing path and arm64 Debian has no /lib64.
+func TestHostDirs(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "lib64")
+	if got := hostDirs("/usr", missing); !slices.Equal(got, []string{"/usr"}) {
+		t.Fatalf("hostDirs = %q, want [/usr]", got)
 	}
 }

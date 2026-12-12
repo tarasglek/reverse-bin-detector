@@ -30,13 +30,22 @@ var etcSymlinks = []string{"resolv.conf"}
 // /run/resolvconf and /run/NetworkManager are legitimate resolv.conf homes.
 var broadDirs = []string{"/", "/run", "/var", "/tmp", "/home", "/root"}
 
+// hostDirs keeps the system dirs this host has: landrun refuses a missing
+// path, and arm64 Debian has no /lib64.
+func hostDirs(dirs ...string) []string {
+	return slices.DeleteFunc(dirs, func(d string) bool {
+		_, err := os.Stat(d)
+		return err != nil
+	})
+}
+
 // SOPSPolicy restricts sops decrypting an app's secrets: system files, the
 // sops binary, and the age key, with no network. Secrets files are tenant
 // controlled, and their metadata can point sops at KMS, Vault, cloud metadata
 // endpoints, or gpg.
 func SOPSPolicy(sopsPath, ageKeyFile string) Policy {
 	p := Policy{
-		readOnlyExec: []string{"/bin", "/usr", "/lib", "/lib64", sopsPath},
+		readOnlyExec: append(hostDirs("/bin", "/usr", "/lib", "/lib64"), sopsPath),
 		readOnly:     []string{"/etc"},
 	}
 	if ageKeyFile != "" {
@@ -53,7 +62,7 @@ func RuntimePolicy(appDir string, static bool, socketDir string) (Policy, error)
 
 func runtimePolicy(appDir string, static bool, socketDir string, etcDir string) (Policy, error) {
 	p := Policy{
-		readOnlyExec: []string{"/bin", "/usr", "/lib", "/lib64", "/proc", "/sys/fs/cgroup"},
+		readOnlyExec: append(hostDirs("/bin", "/usr", "/lib", "/lib64"), "/proc", "/sys/fs/cgroup"),
 		readOnly:     []string{"/etc"},
 		readWrite:    []string{"/dev"},
 	}
