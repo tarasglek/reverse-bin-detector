@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -136,7 +137,11 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 			return App{}, err
 		}
 		a.ReverseProxyTo = "unix/" + filepath.Join(socketDir, "reverse-bin.sock")
-		fallback = []string{"reverse-bin-caddy", "file-server", "--listen", "unix/" + a.ReverseProxyTo[5:], "--root", root}
+		config, err := staticConfig(a.ReverseProxyTo, root)
+		if err != nil {
+			return App{}, err
+		}
+		fallback = []string{"sh", "-c", staticServer, "sh", config}
 	case unix:
 		if k == denoApp {
 			return App{}, fmt.Errorf("main.ts does not support %s", KeySocketPath)
@@ -230,6 +235,40 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 func wrapPIDNamespace(unshare string, command []string) []string {
 	wrapped := []string{unshare, "--map-current-user", "--pid", "--fork", "--mount-proc", "--ipc", "--uts", "--kill-child", "--"}
 	return append(wrapped, command...)
+}
+
+// staticServer runs Caddy with the JSON config in $1 on stdin, so no config
+// file is written. Expansion results in a here-document are not expanded again.
+const staticServer = "exec reverse-bin-caddy run --config - <<EOF\n$1\nEOF"
+
+// staticConfig is what Caddy's file-server command builds for --listen and
+// --root, plus one route first: paths with a segment starting with a dot
+// (.env, .git/, editor and tool state) answer 404, except /.well-known/.
+// Caddy matches the decoded, cleaned path, so %2e and .. do not get past it.
+func staticConfig(listen, root string) (string, error) {
+	type m = map[string]any
+	server := m{
+		"listen":              []string{listen},
+		"read_header_timeout": 10 * time.Second,
+		"idle_timeout":        30 * time.Second,
+		"max_header_bytes":    10240,
+		"routes": []m{
+			{
+				"match":    []m{{"path_regexp": m{"pattern": `(^|/)\.`}, "not": []m{{"path": []string{"/.well-known/*"}}}}},
+				"handle":   []m{{"handler": "static_response", "status_code": 404}},
+				"terminal": true,
+			},
+			{"handle": []m{
+				{"handler": "encode", "encodings": m{"zstd": m{}, "gzip": m{}}, "prefer": []string{"zstd", "gzip"}},
+				{"handler": "file_server", "root": root},
+			}},
+		},
+	}
+	b, err := json.Marshal(m{
+		"admin": m{"disabled": true, "config": m{"persist": false}},
+		"apps":  m{"http": m{"servers": m{"static": server}}},
+	})
+	return string(b), err
 }
 
 func kindCommand(k kind, env map[string]string) []string {

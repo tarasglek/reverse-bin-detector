@@ -94,7 +94,10 @@ func TestKindsServeHTTP(t *testing.T) {
 	for name, files := range map[string]map[string]string{
 		"explicit": {".env": "REVERSE_BIN_COMMAND=exec python3 -m http.server \"$REVERSE_BIN_PORT\" --bind \"$REVERSE_BIN_HOST\"\n", "data/.keep": ""},
 		"deno":     {"main.ts": "export default { fetch: () => new Response('ok') };\n", "data/.keep": ""},
-		"static":   {"index.html": "<h1>ok</h1>\n"},
+		"static": {
+			"index.html": "<h1>ok</h1>\n", ".env": "SECRET=x\n", ".git/config": "", "sub/.hidden": "",
+			".well-known/security.txt": "ok\n",
+		},
 		"explicit on a stale socket": {
 			".env":       "REVERSE_BIN_COMMAND=exec reverse-bin-caddy file-server --listen \"unix/$SOCKET_PATH\" --root .\nSOCKET_PATH=data/s.sock\n",
 			"index.html": "ok\n", "data/.keep": "",
@@ -152,6 +155,27 @@ func TestKindsServeHTTP(t *testing.T) {
 			})
 			if !ok {
 				t.Fatalf("no 200 from %s; app output:\n%s", a.ReverseProxyTo, logs.String())
+			}
+			status := func(path string) int {
+				resp, err := client.Get("http://app" + path)
+				if err != nil {
+					t.Fatalf("GET %s: %v", path, err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				return resp.StatusCode
+			}
+			if name == "static" {
+				// Dot paths are never served, encoded or nested; /.well-known/
+				// is.
+				for path, want := range map[string]int{
+					"/.env": 404, "/%2eenv": 404, "/.git/config": 404, "/sub/.hidden": 404, "/sub/../.env": 404,
+					"/.well-known/security.txt": 200, "/index.html": 200,
+				} {
+					if got := status(path); got != want {
+						t.Errorf("GET %s = %d, want %d", path, got, want)
+					}
+				}
 			}
 			if name == "deno" {
 				return // deno serve --watch ignores SIGTERM; reverse_bin SIGKILLs it after its grace
