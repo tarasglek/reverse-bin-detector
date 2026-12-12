@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -334,5 +335,72 @@ func TestLandrunRuntimePolicyAllowsWriteThenExecInData(t *testing.T) {
 	}
 	if got, want := string(out), "ran\nsrc-ro\n"; got != want {
 		t.Fatalf("output = %q, want %q", got, want)
+	}
+}
+
+// unixConnectHelper makes the test binary a unix socket client: run with
+// UNIX_CONNECT=path it exits 0 if connect(2) to path succeeds, 3 if not.
+func init() {
+	path := os.Getenv("UNIX_CONNECT")
+	if path == "" {
+		return
+	}
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		os.Exit(3)
+	}
+	c.Close()
+	os.Exit(0)
+}
+
+// TestLandrunUnixConnectsStayInAppDir runs RuntimePolicy on a real ABI 9+
+// kernel: an app reaches a socket under its own data/ but not another
+// same-uid app's, the case of a database listening on a pathname socket.
+func TestLandrunUnixConnectsStayInAppDir(t *testing.T) {
+	requireLandrun(t)
+	if abi := landlockABI(); abi < UnixABI {
+		t.Skipf("kernel Landlock ABI %d < %d", abi, UnixABI)
+	}
+	root := t.TempDir()
+	self, other := filepath.Join(root, "self"), filepath.Join(root, "other")
+	listen := func(dir string) string {
+		if err := os.MkdirAll(filepath.Join(dir, "data", "run"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "data", "run", ".s.PGSQL.5432")
+		l, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		return path
+	}
+	own, foreign := listen(self), listen(other)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := RuntimePolicy(self, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.readOnlyExec = append(p.readOnlyExec, filepath.Dir(exe))
+	for path, want := range map[string]int{own: 0, foreign: 3} {
+		argv := Command(p, []string{"UNIX_CONNECT"}, []string{exe})
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "UNIX_CONNECT=" + path}
+		out, _ := cmd.CombinedOutput()
+		if got := cmd.ProcessState.ExitCode(); got != want {
+			t.Errorf("connect %s: exit %d, want %d\n%s", path, got, want, out)
+		}
 	}
 }
