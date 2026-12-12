@@ -51,7 +51,8 @@ It accepts only `rb-ssh APP` or `rb-ssh -c "<dir>/rb-ssh APP"` (it is also the s
 ## Development
 
 ```sh
-make check   # vet, gofmt, tests (landrun-backed ones skip without landrun)
+make check   # vet, gofmt, tests; Landlock tests fail below ABI 11 or without landrun
+make ci      # the same, tests in unkernel (Linux 7.3 as wasm; Node >= 24.20)
 ```
 
 To release `vX.Y.Z`: write `release-notes/vX.Y.Z.md` (at most 100 words), run `make release-notes TAG=vX.Y.Z` and `make deps-check` (commit any diff), then push the tag.
