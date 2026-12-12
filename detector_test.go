@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net"
 	"os"
@@ -202,17 +203,46 @@ func TestLoadEnv(t *testing.T) {
 }
 
 // TestSOPSUnderLandrun runs the production path: sops confined by landrun,
-// ciphertext on stdin, the age key readable by name, nothing else writable.
+// ciphertext on stdin, the age key readable by name; nothing else writable
+// or readable, and no TCP or UDP even to loopback.
 func TestSOPSUnderLandrun(t *testing.T) {
 	landrun := requireLandrun(t)
 	bin, escape, key := t.TempDir(), filepath.Join(t.TempDir(), "escape"), filepath.Join(t.TempDir(), "age.key")
 	writeFile(t, key, "AGE-SECRET-KEY-TEST\n", 0o600)
-	writeFile(t, filepath.Join(bin, "sops"), "#!/bin/sh\nread -r l\ntouch "+escape+" || true\necho \"KEY=$(cat \"$SOPS_AGE_KEY_FILE\")\"\necho \"IN=$l\"\n", 0o755)
+	other := filepath.Join(appDir(t, map[string]string{".env": "SECRET=x\n"}), ".env")
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	// NET is "denied,denied" only if Landlock refuses both connects.
+	netProbe := `import socket,sys
+r=[]
+for t,p in ((socket.SOCK_STREAM,int(sys.argv[1])),(socket.SOCK_DGRAM,int(sys.argv[2]))):
+    try:
+        s=socket.socket(socket.AF_INET,t); s.connect(("127.0.0.1",p)); s.send(b"x"); r.append("open")
+    except PermissionError:
+        r.append("denied")
+print(",".join(r))`
+	sops := fmt.Sprintf("#!/bin/sh\nread -r l\ntouch %s || true\n"+
+		"cat %s >/dev/null 2>&1 && echo READ=open || echo READ=denied\n"+
+		"echo \"NET=$(python3 -c '%s' %d %d)\"\n"+
+		"echo \"KEY=$(cat \"$SOPS_AGE_KEY_FILE\")\"\necho \"IN=$l\"\n",
+		escape, other, netProbe, tcp.Addr().(*net.TCPAddr).Port, udp.LocalAddr().(*net.UDPAddr).Port)
+	writeFile(t, filepath.Join(bin, "sops"), sops, 0o755)
 	t.Setenv("PATH", bin+":"+filepath.Dir(landrun)+":/usr/bin:/bin")
 	t.Setenv("SOPS_AGE_KEY_FILE", key)
 	env, err := loadEnv(context.Background(), appDir(t, map[string]string{"secrets.enc.json": `{"sops":1}` + "\n"}), true)
 	if err != nil || env["KEY"] != "AGE-SECRET-KEY-TEST" || env["IN"] != `{"sops":1}` {
 		t.Fatalf("env %v err %v", env, err)
+	}
+	if env["READ"] != "denied" || env["NET"] != "denied,denied" {
+		t.Fatalf("sops reached another app's file or the network: READ=%q NET=%q", env["READ"], env["NET"])
 	}
 	if _, err := os.Stat(escape); err == nil {
 		t.Fatal("sops wrote outside its sandbox")
@@ -223,14 +253,15 @@ func requireLandrun(t *testing.T) string {
 	t.Helper()
 	path, err := exec.LookPath("landrun")
 	if err != nil {
-		t.Skip("landrun not installed")
+		t.Fatal("landrun not installed: make landrun")
 	}
 	requireLandlock(t)
 	return path
 }
 
-// requireLandlock fails, never skips: on a kernel below MinLandlockABI the
-// sandbox tests would not run, and a sandbox regression would pass unnoticed.
+// requireLandlock and requireLandrun fail, never skip: on a kernel below
+// MinLandlockABI or without landrun the sandbox tests would not run, and a
+// sandbox regression would pass unnoticed.
 func requireLandlock(t *testing.T) {
 	t.Helper()
 	if err := RequireLandlock(); err != nil {
@@ -368,9 +399,11 @@ func TestPlanInvariants(t *testing.T) {
 				}
 				x := a.Executable
 				dash := slices.Index(x, "--")
-				if filepath.Base(x[0]) != "unshare" || !filepath.IsAbs(x[0]) || !slices.Contains(x[:dash], "--kill-child") || !slices.Contains(x[:dash], "--pid") ||
+				// Own PID, IPC and UTS namespaces and /proc; killed with its parent.
+				ns := []string{"--map-current-user", "--pid", "--fork", "--mount-proc", "--ipc", "--uts", "--kill-child"}
+				if filepath.Base(x[0]) != "unshare" || !filepath.IsAbs(x[0]) || !slices.Equal(x[1:dash], ns) ||
 					filepath.Base(x[dash+1]) != "landrun" || !filepath.IsAbs(x[dash+1]) {
-					t.Fatalf("not absolute unshare --pid --kill-child -- absolute landrun: %q", x)
+					t.Fatalf("not absolute unshare %q -- absolute landrun: %q", ns, x)
 				}
 				inner := x[dash+1+slices.Index(x[dash+1:], "--")+1:]
 				if !slices.Equal(inner[:4], []string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}) {
@@ -436,4 +469,81 @@ func FuzzParseDotEnv(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestPlanRefusesOldKernel: plan, and so --as-app, refuses a sandboxed app
+// on a kernel below MinLandlockABI instead of running a weaker sandbox.
+func TestPlanRefusesOldKernel(t *testing.T) {
+	old := landlockABI
+	landlockABI = func() int { return MinLandlockABI - 1 }
+	t.Cleanup(func() { landlockABI = old })
+	dir := appDir(t, map[string]string{".env": "REVERSE_BIN_COMMAND=./srv\n"})
+	for _, command := range [][]string{nil, {"sh"}} {
+		if _, err := plan(context.Background(), dir, "", true, command, false); err == nil || !strings.Contains(err.Error(), "Landlock ABI") {
+			t.Errorf("command %q: err = %v, want Landlock ABI refusal", command, err)
+		}
+	}
+}
+
+// TestStaticAppsGetOwnSocketDir: each static app serves in a socket dir of
+// its own under staticRoot, and only that dir is writable to it.
+func TestStaticAppsGetOwnSocketDir(t *testing.T) {
+	requireLandlock(t)
+	setStaticRoot(t)
+	var dirs []string
+	for range 2 {
+		a, err := plan(context.Background(), appDir(t, map[string]string{"index.html": "ok\n"}), "", true, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockDir := filepath.Dir(strings.TrimPrefix(a.ReverseProxyTo, "unix/"))
+		if filepath.Dir(sockDir) != staticRoot {
+			t.Fatalf("socket dir %s not directly under %s", sockDir, staticRoot)
+		}
+		var rw []string
+		for i, arg := range a.Executable {
+			if arg == "--rw" {
+				rw = append(rw, a.Executable[i+1])
+			}
+		}
+		if !slices.Equal(rw, []string{"/dev", sockDir}) {
+			t.Fatalf("writable = %q, want /dev and %s", rw, sockDir)
+		}
+		dirs = append(dirs, sockDir)
+	}
+	if dirs[0] == dirs[1] {
+		t.Fatalf("two static apps share socket dir %s", dirs[0])
+	}
+}
+
+// TestPlanRefusesSymlinksOutOfApp: the files that pick the app kind and the
+// SOCKET_PATH directory are resolved inside the app dir, so a symlink to
+// another app's files is an error, not a static site or a socket there.
+func TestPlanRefusesSymlinksOutOfApp(t *testing.T) {
+	outside := t.TempDir()
+	writeFile(t, filepath.Join(outside, "index.html"), "other app\n", 0o644)
+	for name, link := range map[string]string{
+		"index.html": filepath.Join(outside, "index.html"),
+		"main.ts":    filepath.Join(outside, "index.html"),
+		"sock":       outside, // with SOCKET_PATH=sock/s.sock
+		"control":    "",      // no symlink: a plain index.html plans
+	} {
+		files := map[string]string{}
+		if name == "sock" {
+			files[".env"] = "REVERSE_BIN_COMMAND=./srv\nSOCKET_PATH=sock/s.sock\n"
+		}
+		if link == "" {
+			files["index.html"] = "ok\n"
+		}
+		dir := appDir(t, files)
+		if link != "" {
+			if err := os.Symlink(link, filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := planOf(t, dir)
+		if (err == nil) != (link == "") {
+			t.Errorf("%s: err = %v, want error: %v", name, err, link != "")
+		}
+	}
 }

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -11,7 +13,8 @@ import (
 func appsRoot(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	for _, app := range []string{"todo", "my-app.v2"} {
+	// todo/data exists, so "todo/data" is refused for its slash, not as missing.
+	for _, app := range []string{"todo", "todo/data", "my-app.v2"} {
 		if err := os.Mkdir(filepath.Join(root, app), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +104,7 @@ func TestParseCommand(t *testing.T) {
 		{"one-shot", map[string]string{"SSH_ORIGINAL_COMMAND": "deno task migrate"}, []string{"sh", "-c", "deno task migrate"}},
 		{
 			"terminal env passthrough",
-			map[string]string{"TERM": "xterm-256color", "LANG": "C.UTF-8", "SSH_ORIGINAL_COMMAND": "ls", "HOME": "/ignored"},
+			map[string]string{"TERM": "xterm-256color", "LANG": "C.UTF-8", "SSH_ORIGINAL_COMMAND": "ls", "HOME": "/ignored", "LD_PRELOAD": "/x.so", "BASH_ENV": "/x"},
 			[]string{"/usr/bin/env", "TERM=xterm-256color", "LANG=C.UTF-8", "sh", "-c", "ls"},
 		},
 	}
@@ -123,5 +126,25 @@ func TestParseRefusesFileTransferSubsystems(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "sftp/scp") {
 			t.Fatalf("Parse with %q: error = %v, want sftp/scp refusal", cmd, err)
 		}
+	}
+}
+
+// TestRunFixesPathAndAgeKey: rb-ssh replaces PATH and SOPS_AGE_KEY_FILE from
+// the SSH session with its compiled-in values before planning.
+func TestRunFixesPathAndAgeKey(t *testing.T) {
+	root := appsRoot(t)
+	t.Setenv("PATH", "/client/bin")
+	t.Setenv("SOPS_AGE_KEY_FILE", "/client/key")
+	t.Setenv("SSH_ORIGINAL_COMMAND", "true")
+	cfg := Config{AppsRoot: root, Path: "/usr/bin:/bin", AgeKeyFile: "/keys/age.key"}
+	var got []string
+	err := Run(context.Background(), []string{"rb-ssh", "todo"}, cfg, func(_ context.Context, appDir string, command []string) error {
+		got = append([]string{appDir, os.Getenv("PATH"), os.Getenv("SOPS_AGE_KEY_FILE")}, command...)
+		return nil
+	})
+	// Terminal env passthrough may sit between them (TestParseCommand).
+	want := []string{filepath.Join(root, "todo"), "/usr/bin:/bin", "/keys/age.key", "sh", "-c", "true"}
+	if err != nil || len(got) < 6 || !slices.Equal(got[:3], want[:3]) || !slices.Equal(got[len(got)-3:], want[3:]) {
+		t.Fatalf("Run handed %q (err %v), want %q", got, err, want)
 	}
 }

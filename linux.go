@@ -9,8 +9,9 @@ import (
 	"syscall"
 )
 
-// landlockABI returns the kernel's Landlock ABI version, or 0 without Landlock.
-func landlockABI() int {
+// kernelLandlockABI returns the kernel's Landlock ABI version, or 0 without
+// Landlock.
+func kernelLandlockABI() int {
 	// landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION); the
 	// syscall number is 444 on every architecture.
 	abi, _, errno := syscall.Syscall(444, 0, 0, 1)
