@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			panic(err)
 		}
-		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath}
+		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath, "sshAgeKeyFile": &sshAgeKeyFile}
 		for line := range strings.Lines(string(data)) {
 			k, v, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
 			*vars[k] = v
@@ -199,6 +199,13 @@ func TestAsApp(t *testing.T) {
 	if _, err := run("--as-app-dev", dir, "touch", filepath.Join(dir, "src")); err != nil {
 		t.Errorf("--as-app-dev could not write the source: %v", err)
 	}
+	// Its own .env is readable; another app's is not.
+	if out, err := run("--as-app", dir, "cat", filepath.Join(dir, ".env")); err != nil || out != "CUSTOM=secret\n" {
+		t.Errorf("--as-app could not read its own .env: %q %v", out, err)
+	}
+	if out, err := run("--as-app", dir, "cat", filepath.Join(app(), ".env")); err == nil {
+		t.Errorf("--as-app read another app's .env: %q", out)
+	}
 	// A unique sleep duration identifies this test's sandboxed process.
 	pattern := "^sleep " + regexp.QuoteMeta(fmt.Sprintf("3600.%06d", os.Getpid())) + "$"
 	t.Cleanup(func() { _ = exec.Command("pkill", "-KILL", "-f", pattern).Run() })
@@ -356,4 +363,29 @@ func freeTestPort(t *testing.T) string {
 	}
 	defer l.Close()
 	return fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
+}
+
+// TestRBSSHAgeKeyIsCompiledIn: rb-ssh decrypts an app's secrets with its
+// compiled-in age key, not one the SSH session names.
+func TestRBSSHAgeKeyIsCompiledIn(t *testing.T) {
+	landrun := requireLandrun(t)
+	root, bin := t.TempDir(), t.TempDir()
+	compiled, client := filepath.Join(t.TempDir(), "age.key"), filepath.Join(t.TempDir(), "age.key")
+	writeFile(t, compiled, "compiled\n", 0o600)
+	writeFile(t, client, "client\n", 0o600)
+	writeFile(t, filepath.Join(root, "todo", "main.ts"), "", 0o644)
+	writeFile(t, filepath.Join(root, "todo", "secrets.enc.json"), "{}\n", 0o644)
+	// A fake sops that reports which key file it was given.
+	writeFile(t, filepath.Join(bin, "sops"), "#!/bin/sh\ncat >/dev/null\necho \"KEYFILE=$SOPS_AGE_KEY_FILE\"\n", 0o755)
+	_, rbssh := linkDetector(t, map[string]string{
+		"staticRoot": t.TempDir(), "sshAppsRoot": root, "sshAgeKeyFile": compiled,
+		"sshPath": bin + ":" + filepath.Dir(landrun) + ":/usr/bin:/bin",
+	})
+	cmd := exec.Command(rbssh, "todo")
+	cmd.Env = []string{"PATH=/nonexistent", "SOPS_AGE_KEY_FILE=" + client, `SSH_ORIGINAL_COMMAND=printf %s "$KEYFILE"`}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if out, err := cmd.Output(); err != nil || string(out) != compiled {
+		t.Fatalf("app saw key file %q (%v), want %q\n%s", out, err, compiled, stderr.Bytes())
+	}
 }

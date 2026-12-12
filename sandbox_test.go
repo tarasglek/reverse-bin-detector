@@ -16,7 +16,7 @@ import (
 // TestSOPSPolicy pins the whole sops sandbox: system dirs, the binary and the
 // key read-only, nothing writable, no network, no sockets.
 func TestSOPSPolicy(t *testing.T) {
-	system := hostDirs("/bin", "/usr", "/lib", "/lib64")
+	system := hostDirs(systemDirs...)
 	want := Policy{readOnlyExec: append(slices.Clone(system), "/opt/sops"), readOnly: []string{"/etc", "/keys/age.txt"}}
 	if got := SOPSPolicy("/opt/sops", "/keys/age.txt"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("SOPSPolicy = %#v, want %#v", got, want)
@@ -48,7 +48,7 @@ func TestRuntimePolicy(t *testing.T) {
 	// A regular resolv.conf: no resolver grants (TestEtcSymlinkGrants).
 	etcDir := t.TempDir()
 	writeSandboxTestFile(t, filepath.Join(etcDir, "resolv.conf"), "nameserver 127.0.0.53\n")
-	system := append(hostDirs("/bin", "/usr", "/lib", "/lib64"), "/proc", "/sys/fs/cgroup", appDir)
+	system := append(hostDirs(systemDirs...), "/proc", "/sys/fs/cgroup", appDir)
 
 	want := Policy{
 		readOnlyExec:        system,
@@ -68,11 +68,19 @@ func TestRuntimePolicy(t *testing.T) {
 	}
 }
 
+// TestSystemDirs pins the system dirs every sandbox may read and execute, so
+// one added there, perhaps missing on the test host, still fails.
+func TestSystemDirs(t *testing.T) {
+	if want := []string{"/bin", "/usr", "/lib", "/lib64"}; !slices.Equal(systemDirs, want) {
+		t.Fatalf("systemDirs = %q, want %q", systemDirs, want)
+	}
+}
+
 // TestBroadDirs pins the parents never granted for an /etc symlink target;
-// TestEtcSymlinkGrants proves the refusal for /tmp.
+// TestEtcSymlinkGrants proves the refusal for each one it can reach.
 func TestBroadDirs(t *testing.T) {
-	for _, dir := range []string{"/", "/run", "/var", "/tmp", "/home", "/root"} {
-		assertContains(t, broadDirs, dir)
+	if want := []string{"/", "/run", "/var", "/tmp", "/home", "/root"}; !slices.Equal(broadDirs, want) {
+		t.Fatalf("broadDirs = %q, want %q", broadDirs, want)
 	}
 }
 
@@ -89,6 +97,15 @@ func TestEtcSymlinkGrants(t *testing.T) {
 	tmpFile.Close()
 	t.Cleanup(func() { os.Remove(tmpFile.Name()) })
 
+	// An existing entry directly in dir, so its parent is exactly dir. /root
+	// is unreadable to a non-root test; TestBroadDirs pins it.
+	entryIn := func(dir string) string {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("need an entry in %s: %v", dir, err)
+		}
+		return filepath.Join(dir, entries[0].Name())
+	}
 	tests := []struct {
 		name   string
 		appDir string // defaults to appDir
@@ -102,6 +119,10 @@ func TestEtcSymlinkGrants(t *testing.T) {
 		{name: "broken symlink adds nothing", link: filepath.Join(targetDir, "missing")},
 		// appDir must not be under /tmp, or the app-dir guard would refuse it first.
 		{name: "broad parent refused", appDir: "/apps/demo", link: tmpFile.Name()},
+		{name: "root refused", appDir: "/apps/demo", link: "/usr"},
+		{name: "/run refused", appDir: "/apps/demo", link: entryIn("/run")},
+		{name: "/var refused", appDir: "/apps/demo", link: entryIn("/var")},
+		{name: "/home refused", appDir: "/apps/demo", link: entryIn("/home")},
 		{name: "app dir ancestor refused", appDir: filepath.Join(targetDir, "app"), link: target},
 		{name: "static app adds nothing", link: target, static: true},
 	}
@@ -122,6 +143,10 @@ func TestEtcSymlinkGrants(t *testing.T) {
 			if got := extraGrants(p.readOnly, "/etc", "/sys"); !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("runtime extra read-only grants = %#v, want %#v", got, tt.want)
 			}
+			// The resolver dir is read-only: nothing beyond /dev is writable.
+			if !slices.Equal(p.readWrite, []string{"/dev"}) {
+				t.Fatalf("readWrite = %#v, want only /dev", p.readWrite)
+			}
 			// Unix connects: the app's own sockets and the resolver's, nothing else.
 			if wantUnix := append([]string{app}, tt.want...); !tt.static && !reflect.DeepEqual(p.unix, wantUnix) {
 				t.Fatalf("unix grants = %#v, want %#v", p.unix, wantUnix)
@@ -134,15 +159,12 @@ func TestWithWritable(t *testing.T) {
 	appDir := t.TempDir()
 	base := mustRuntimePolicy(t, appDir, false, "", "/etc")
 	p := base.WithWritable(appDir)
-	assertNotContains(t, p.readOnlyExec, appDir)
-	if !reflect.DeepEqual(p.readWriteExec, []string{appDir}) {
-		t.Fatalf("readWriteExec = %#v, want [%q]", p.readWriteExec, appDir)
-	}
-	if !reflect.DeepEqual(p.readOnly, base.readOnly) || !reflect.DeepEqual(p.readWrite, base.readWrite) || p.unrestrictedNetwork != base.unrestrictedNetwork {
-		t.Fatalf("WithWritable changed other grants: %#v, base %#v", p, base)
-	}
-	if !reflect.DeepEqual(extraGrants(base.readOnlyExec, p.readOnlyExec...), []string{appDir}) {
-		t.Fatalf("readOnlyExec = %#v, want base %#v without %q", p.readOnlyExec, base.readOnlyExec, appDir)
+	// Exactly the app dir moves from --rox to --rwx; every other grant stays.
+	want := base
+	want.readOnlyExec = slices.DeleteFunc(slices.Clone(base.readOnlyExec), func(s string) bool { return s == appDir })
+	want.readWriteExec = []string{appDir}
+	if !reflect.DeepEqual(p, want) {
+		t.Fatalf("WithWritable = %#v, want %#v", p, want)
 	}
 	assertContains(t, base.readOnlyExec, appDir)
 }
@@ -411,11 +433,16 @@ func TestLandrunUnixConnectsStayInAppDir(t *testing.T) {
 }
 
 // TestHostDirs checks missing system dirs are dropped, since landrun refuses
-// a missing path and arm64 Debian has no /lib64.
+// a missing path and arm64 Debian has no /lib64, and that the caller's slice
+// is left alone.
 func TestHostDirs(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "lib64")
-	if got := hostDirs("/usr", missing); !slices.Equal(got, []string{"/usr"}) {
+	dirs := []string{missing, "/usr"}
+	if got := hostDirs(dirs...); !slices.Equal(got, []string{"/usr"}) {
 		t.Fatalf("hostDirs = %q, want [/usr]", got)
+	}
+	if !slices.Equal(dirs, []string{missing, "/usr"}) {
+		t.Fatalf("hostDirs rewrote its argument: %q", dirs)
 	}
 }
 

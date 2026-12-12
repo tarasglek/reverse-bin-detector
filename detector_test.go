@@ -114,8 +114,8 @@ func TestTransport(t *testing.T) {
 	if err != nil || a.ReverseProxyTo != "unix/"+filepath.Join(dir, "data/run/s.sock") || !reflect.DeepEqual(a.Executable, want) {
 		t.Fatalf("SOCKET_PATH: %q executable %q err %v", a.ReverseProxyTo, a.Executable, err)
 	}
-	if st, err := os.Stat(filepath.Join(dir, "data/run")); err != nil || !st.IsDir() {
-		t.Fatalf("socket directory not created: %v", err)
+	if st, err := os.Stat(filepath.Join(dir, "data/run")); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+		t.Fatalf("socket directory not created private (0700): %v %v", st.Mode(), err)
 	}
 	a, err = planOf(t, appDir(t, map[string]string{"index.html": ""}))
 	if err != nil || !strings.HasPrefix(a.ReverseProxyTo, "unix/"+staticRoot+"/app-") || !strings.HasSuffix(a.ReverseProxyTo, "/reverse-bin.sock") || a.Executable[3] != "unix/"+a.ReverseProxyTo[5:] {
@@ -230,16 +230,28 @@ for t,p in ((socket.SOCK_STREAM,int(sys.argv[1])),(socket.SOCK_DGRAM,int(sys.arg
         r.append("denied")
 print(",".join(r))`
 	sops := fmt.Sprintf("#!/bin/sh\nread -r l\ntouch %s || true\n"+
-		"cat %s >/dev/null 2>&1 && echo READ=open || echo READ=denied\n"+
+		// No /dev grant: capture, as a redirect to /dev/null would fail anyway.
+		"x=$(cat %s 2>&1); [ \"$x\" = SECRET=x ] && echo READ=open || echo READ=denied\n"+
 		"echo \"NET=$(python3 -c '%s' %d %d)\"\n"+
-		"echo \"KEY=$(cat \"$SOPS_AGE_KEY_FILE\")\"\necho \"IN=$l\"\n",
+		"echo \"KEY=$(cat \"$SOPS_AGE_KEY_FILE\")\"\necho \"IN=$l\"\n"+
+		"echo \"LEAK=$HOME$USER$SSH_AUTH_SOCK\"\n",
 		escape, other, netProbe, tcp.Addr().(*net.TCPAddr).Port, udp.LocalAddr().(*net.UDPAddr).Port)
 	writeFile(t, filepath.Join(bin, "sops"), sops, 0o755)
 	t.Setenv("PATH", bin+":"+filepath.Dir(landrun)+":/usr/bin:/bin")
 	t.Setenv("SOPS_AGE_KEY_FILE", key)
-	env, err := loadEnv(context.Background(), appDir(t, map[string]string{"secrets.enc.json": `{"sops":1}` + "\n"}), true)
+	t.Setenv("SSH_AUTH_SOCK", "/run/agent.sock") // HOME and USER are set too
+	setStaticRoot(t)
+	// Through plan: a sandboxed app's secrets are decrypted sandboxed.
+	a, err := plan(context.Background(), appDir(t, map[string]string{"main.ts": "", "secrets.enc.json": `{"sops":1}` + "\n"}), "", true, nil, false)
+	env := appEnv(a)
 	if err != nil || env["KEY"] != "AGE-SECRET-KEY-TEST" || env["IN"] != `{"sops":1}` {
 		t.Fatalf("env %v err %v", env, err)
+	}
+	if env["NET"] == "" {
+		t.Fatal("NET empty: the probe needs python3 in /usr/bin or /bin")
+	}
+	if env["LEAK"] != "" {
+		t.Fatalf("sops got HOME, USER or SSH_AUTH_SOCK: %q", env["LEAK"])
 	}
 	if env["READ"] != "denied" || env["NET"] != "denied,denied" {
 		t.Fatalf("sops reached another app's file or the network: READ=%q NET=%q", env["READ"], env["NET"])
@@ -409,6 +421,9 @@ func TestPlanInvariants(t *testing.T) {
 				if !slices.Equal(inner[:4], []string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}) {
 					t.Errorf("landrun does not run the sh PID 1 first: %q", inner)
 				}
+				if slices.Contains(x, "--best-effort") {
+					t.Error("landrun may silently weaken the sandbox: --best-effort")
+				}
 				if static && slices.Contains(x, "--unrestricted-network") {
 					t.Error("static app has network access")
 				}
@@ -500,6 +515,9 @@ func TestStaticAppsGetOwnSocketDir(t *testing.T) {
 		if filepath.Dir(sockDir) != staticRoot {
 			t.Fatalf("socket dir %s not directly under %s", sockDir, staticRoot)
 		}
+		if st, err := os.Stat(sockDir); err != nil || st.Mode().Perm() != 0o700 {
+			t.Fatalf("socket dir %s not private (0700): %v %v", sockDir, st.Mode(), err)
+		}
 		var rw []string
 		for i, arg := range a.Executable {
 			if arg == "--rw" {
@@ -542,8 +560,8 @@ func TestPlanRefusesSymlinksOutOfApp(t *testing.T) {
 			}
 		}
 		_, err := planOf(t, dir)
-		if (err == nil) != (link == "") {
-			t.Errorf("%s: err = %v, want error: %v", name, err, link != "")
+		if link == "" && err != nil || link != "" && (err == nil || !strings.Contains(err.Error(), "escapes from parent")) {
+			t.Errorf("%s: err = %v, want os.Root escape refusal: %v", name, err, link != "")
 		}
 	}
 }
