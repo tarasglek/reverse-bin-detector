@@ -16,7 +16,7 @@ type Policy struct {
 	readOnlyExec        []string
 	readWriteExec       []string // app data/ and WithWritable
 	readWrite           []string
-	unix                []string // pathname unix sockets it may connect to (ABI 9)
+	unix                []string // pathname unix sockets it may connect to
 	unrestrictedNetwork bool
 	bindTCP             []string // ports or ranges; "0": ports the kernel picks
 }
@@ -161,20 +161,24 @@ func landrunArgs(p Policy) []string {
 	return args
 }
 
-// MinLandlockABI is the oldest kernel Landlock ABI the sandbox accepts. ABI 6
-// (Linux 6.12, Debian trixie) covers every right the policies use, including
-// abstract UNIX socket and signal scoping. landrun applies the newer ABIs'
-// default restrictions when the kernel has them, and warns on stderr when not.
-const MinLandlockABI = 6
-
-// UnixABI is the Landlock ABI that restricts pathname unix socket connects.
-// landrun's strict mode refuses --unix below it, so it is passed only from it.
-const UnixABI = 9
+// MinLandlockABI is the oldest kernel Landlock ABI the sandbox accepts: 11
+// (Linux 7.3; Debian trixie-backports). Below 9 an app can connect to any
+// pathname unix socket its user can reach, such as another app's database;
+// below 10 sops, which has no network, can still use UDP; below 11 Landlock
+// does not guard whiteout creation. landrun only warns about these, so they
+// are refused here. Apps keep unrestricted UDP on any ABI: landrun restricts
+// it only without --unrestricted-network.
+const MinLandlockABI = 11
 
 // RequireLandlock fails below MinLandlockABI, so every plan that runs landrun
-// has every right its policy uses.
+// gets every restriction landrun applies.
 func RequireLandlock() error {
-	if abi := landlockABI(); abi < MinLandlockABI {
+	return requireABI(landlockABI())
+}
+
+// requireABI is RequireLandlock on a kernel with Landlock ABI abi.
+func requireABI(abi int) error {
+	if abi < MinLandlockABI {
 		return fmt.Errorf("kernel Landlock ABI %d < %d: refusing to run without a sandbox", abi, MinLandlockABI)
 	}
 	return nil
@@ -186,14 +190,6 @@ func RequireLandlock() error {
 // --best-effort: an option the kernel cannot enforce is an error, not a
 // silently weaker sandbox.
 func Command(p Policy, envNames []string, command []string) []string {
-	return commandFor(landlockABI(), p, envNames, command)
-}
-
-// commandFor is Command on a kernel with Landlock ABI abi.
-func commandFor(abi int, p Policy, envNames []string, command []string) []string {
-	if abi < UnixABI {
-		p.unix = nil
-	}
 	argv := append([]string{"landrun"}, landrunArgs(p)...)
 	for _, name := range envNames {
 		argv = append(argv, "--env", name)

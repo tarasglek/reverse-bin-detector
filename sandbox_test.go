@@ -142,24 +142,27 @@ func TestWithWritable(t *testing.T) {
 	assertContains(t, base.readOnlyExec, appDir)
 }
 
+// TestRequireABI: the sandbox runs only from Landlock ABI 11 (Linux 7.3),
+// where landrun enforces unix, UDP and whiteout restrictions instead of
+// warning that it cannot.
+func TestRequireABI(t *testing.T) {
+	for abi, ok := range map[int]bool{0: false, 6: false, 10: false, 11: true, 12: true} {
+		if err := requireABI(abi); (err == nil) != ok {
+			t.Errorf("requireABI(%d) = %v, want accepted %v", abi, err, ok)
+		}
+	}
+}
+
 // TestCommand: strict landrun (no --best-effort), env by name, the command
-// after --; --unix only where the kernel enforces it.
+// after --; the unix grants always reach landrun, as every accepted kernel
+// enforces them.
 func TestCommand(t *testing.T) {
-	got := Command(Policy{readOnly: []string{"/etc"}}, []string{"A", "B"}, []string{"app", "--rw", "/"})
-	want := []string{"landrun", "--ro", "/etc", "--env", "A", "--env", "B", "--", "app", "--rw", "/"}
+	p := Policy{readOnly: []string{"/etc"}, unix: []string{"/apps/demo", "/run/systemd/resolve"}}
+	got := Command(p, []string{"A", "B"}, []string{"app", "--rw", "/"})
+	want := []string{"landrun", "--ro", "/etc", "--unix", "/apps/demo", "--unix", "/run/systemd/resolve",
+		"--env", "A", "--env", "B", "--", "app", "--rw", "/"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Command = %#v, want %#v", got, want)
-	}
-	// The unix grants reach landrun exactly from UnixABI; below it strict
-	// landrun would refuse them.
-	p := Policy{readOnly: []string{"/etc"}, unix: []string{"/apps/demo", "/run/systemd/resolve"}}
-	for abi, want := range map[int][]string{
-		UnixABI - 1: {"landrun", "--ro", "/etc", "--", "app"},
-		UnixABI:     {"landrun", "--ro", "/etc", "--unix", "/apps/demo", "--unix", "/run/systemd/resolve", "--", "app"},
-	} {
-		if got := commandFor(abi, p, nil, []string{"app"}); !reflect.DeepEqual(got, want) {
-			t.Fatalf("Command on ABI %d = %#v, want %#v", abi, got, want)
-		}
 	}
 }
 
@@ -353,14 +356,11 @@ func init() {
 	os.Exit(0)
 }
 
-// TestLandrunUnixConnectsStayInAppDir runs RuntimePolicy on a real ABI 9+
-// kernel: an app reaches a socket under its own data/ but not another
-// same-uid app's, the case of a database listening on a pathname socket.
+// TestLandrunUnixConnectsStayInAppDir runs RuntimePolicy under landrun: an app
+// reaches a socket under its own data/ but not another same-uid app's, the
+// case of a database listening on a pathname socket.
 func TestLandrunUnixConnectsStayInAppDir(t *testing.T) {
 	requireLandrun(t)
-	if abi := landlockABI(); abi < UnixABI {
-		t.Skipf("kernel Landlock ABI %d < %d", abi, UnixABI)
-	}
 	root := t.TempDir()
 	self, other := filepath.Join(root, "self"), filepath.Join(root, "other")
 	listen := func(dir string) string {
