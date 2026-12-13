@@ -135,6 +135,28 @@ func TestPickExecutable(t *testing.T) {
 	}
 }
 
+// TestLookPathIn pins command resolution for uproot as execvp does it: a
+// slash means a path (relative to the app dir), otherwise the first
+// executable on PATH, whose relative entries are under the app dir.
+func TestLookPathIn(t *testing.T) {
+	dir := appDir(t, map[string]string{"bin/tool*": "", "lib/tool": "", "app.bin*": ""})
+	for _, tc := range []struct{ name, path, want string }{
+		{"./app.bin", "", dir + "/app.bin"},                // relative path, not searched
+		{"/abs/x", "", "/abs/x"},                           // absolute path, as is
+		{"tool", "lib:bin", dir + "/bin/tool"},             // lib/tool is not executable
+		{"tool", dir + "/bin:/usr/bin", dir + "/bin/tool"}, // absolute entry
+		{"app.bin", ":/usr/bin", dir + "/app.bin"},         // empty entry is the app dir
+	} {
+		if got, err := lookPathIn(tc.name, tc.path, dir); err != nil || got != tc.want {
+			t.Errorf("lookPathIn(%q, %q) = %q, %v; want %q", tc.name, tc.path, got, err, tc.want)
+		}
+	}
+	// Not found is an error naming the PATH searched.
+	if _, err := lookPathIn("nope", "bin", dir); err == nil || !strings.Contains(err.Error(), `"bin"`) {
+		t.Errorf("missing command: err = %v, want one naming PATH \"bin\"", err)
+	}
+}
+
 // TestTransport pins the address handling, as in v0.1.22: TCP with a free
 // port in REVERSE_BIN_PORT unless the app sets it, a SOCKET_PATH app with its
 // directory created and its stale socket removed inside the command, static
@@ -723,8 +745,13 @@ func TestUprootServesTCPAppsOnSocketDir(t *testing.T) {
 	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
 		t.Fatalf("socket dir %s not private (0700): %v", dir, err)
 	}
+	// The command reaches uproot resolved on the app's PATH, with no shell in between.
+	deno, err := exec.LookPath("deno")
+	if err != nil {
+		t.Fatal(err)
+	}
 	argv := strings.Join(a.Executable, " ")
-	wantCmd := uprootPath + " -r / --keep-env -e PATH=" + os.Getenv("PATH") + " -e HOME=" + app + "/data -e TMPDIR=data -w " + app + " -p *:" + dir + "/ -- /bin/sh -c exec \"$@\" sh deno serve --watch --allow-all --host 127.0.0.1 --port 8000 main.ts"
+	wantCmd := uprootPath + " -r / --keep-env -e PATH=" + os.Getenv("PATH") + " -e HOME=" + app + "/data -e TMPDIR=data -w " + app + " -p *:" + dir + "/ -- " + deno + " serve --watch --allow-all --host 127.0.0.1 --port 8000 main.ts"
 	if !strings.Contains(argv, wantCmd) {
 		t.Fatalf("command %q lacks %q", argv, wantCmd)
 	}

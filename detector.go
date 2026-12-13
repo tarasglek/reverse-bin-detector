@@ -240,10 +240,16 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	if useUproot {
 		// uproot runs an absolute path, and --keep-env still resets PATH, HOME
 		// and TMPDIR (HOME=/root costs Deno 150 ms of cache-write retries):
-		// pass the app's, and let sh find the command on its PATH.
+		// pass the app's. The command is resolved here on the app's PATH, not
+		// by a shell inside uproot, which would cost every trapped syscall of
+		// a shell start (0.8 ms).
+		exe, err := lookPathIn(command[0], env["PATH"], appDir)
+		if err != nil {
+			return App{}, err
+		}
 		command = append([]string{uprootPath, "-r", "/", "--keep-env",
 			"-e", "PATH=" + env["PATH"], "-e", "HOME=" + env["HOME"], "-e", "TMPDIR=" + env["TMPDIR"],
-			"-w", appDir, "-p", "*:" + socketDir + "/", "--", "/bin/sh", "-c", `exec "$@"`, "sh"}, command...)
+			"-w", appDir, "-p", "*:" + socketDir + "/", "--", exe}, command[1:]...)
 	}
 	names := slices.Sorted(maps.Keys(env))
 	for _, name := range names {
@@ -390,6 +396,28 @@ func kindCommand(k kind, env map[string]string, entry string) []string {
 		return []string{"./" + entry}
 	}
 	return []string{"sh", "-c", env[KeyReverseBinCommand]}
+}
+
+// lookPathIn resolves name as execvp would with PATH=path in directory dir:
+// a name with a slash is taken as is (relative to dir), any other is the first
+// executable regular file in path's entries (relative ones under dir).
+func lookPathIn(name, path, dir string) (string, error) {
+	abs := func(p string) string {
+		if filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(dir, p)
+	}
+	if strings.Contains(name, "/") {
+		return abs(name), nil
+	}
+	for _, d := range filepath.SplitList(path) {
+		p := filepath.Join(abs(cmp.Or(d, ".")), name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("%s: not found on the app's PATH %q", name, path)
 }
 
 func setDefault(env map[string]string, k, v string) {
