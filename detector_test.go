@@ -48,8 +48,24 @@ func setStaticRoot(t *testing.T) {
 	t.Cleanup(func() { staticRoot = old })
 }
 
+// useTCP tests builds that opt out with -X main.uprootPath=.
+func useTCP(t *testing.T) {
+	t.Helper()
+	old := uprootPath
+	uprootPath = ""
+	t.Cleanup(func() { uprootPath = old })
+}
+
+func setSocketRoot(t *testing.T) {
+	t.Helper()
+	old := socketRoot
+	socketRoot = t.TempDir()
+	t.Cleanup(func() { socketRoot = old })
+}
+
 func planOf(t *testing.T, dir string) (App, error) {
 	t.Helper()
+	useTCP(t)
 	setStaticRoot(t)
 	return plan(context.Background(), dir, "", false, nil, false)
 }
@@ -165,7 +181,7 @@ func TestTransport(t *testing.T) {
 	a, err := planOf(t, appDir(t, map[string]string{"main.ts": ""}))
 	env := appEnv(a)
 	if _, port, _ := net.SplitHostPort(a.ReverseProxyTo); err != nil || env["REVERSE_BIN_PORT"] != port || env["REVERSE_BIN_HOST"] != "127.0.0.1" || port == "" {
-		t.Fatalf("default TCP: %q env %v err %v", a.ReverseProxyTo, env, err)
+		t.Fatalf("TCP opt-out: %q env %v err %v", a.ReverseProxyTo, env, err)
 	}
 	a, _ = planOf(t, appDir(t, map[string]string{"main.ts": "", ".env": "REVERSE_BIN_PORT=9001\nREVERSE_BIN_HOST=0.0.0.0\n"}))
 	if a.ReverseProxyTo != "127.0.0.1:9001" || appEnv(a)["REVERSE_BIN_HOST"] != "0.0.0.0" {
@@ -211,7 +227,7 @@ func TestTransport(t *testing.T) {
 // unless the app supplies a health path.
 func TestEnvAndHealth(t *testing.T) {
 	dir := appDir(t, map[string]string{"main.ts": "", ".env": "A='x y'\n# c\nHOME=/h\nREVERSE_BIN_HEALTH_METHOD=get\nREVERSE_BIN_HEALTH_STATUS=2xx\n"})
-	setStaticRoot(t)
+	useTCP(t)
 	a, err := plan(context.Background(), dir, "Demo.Example.test", false, nil, false)
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +319,7 @@ print(",".join(r))`
 	t.Setenv("PATH", bin+":"+filepath.Dir(landrun)+":/usr/bin:/bin")
 	t.Setenv("SOPS_AGE_KEY_FILE", key)
 	t.Setenv("SSH_AUTH_SOCK", "/run/agent.sock") // HOME and USER are set too
-	setStaticRoot(t)
+	useTCP(t)
 	// Through plan: a sandboxed app's secrets are decrypted sandboxed.
 	a, err := plan(context.Background(), appDir(t, map[string]string{"main.ts": "", "secrets.enc.json": `{"sops":1}` + "\n"}), "", true, nil, false)
 	env := appEnv(a)
@@ -393,6 +409,7 @@ const contractJSON = `{"executable":["unshare","--","sh","-c","./srv"],"working_
 // except the ones apps set for themselves that nothing before the sandbox
 // reads.
 func TestGlibcUnsecureEnv(t *testing.T) {
+	setSocketRoot(t)
 	allowed := []string{"TMPDIR", "TZDIR", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "RESOLV_HOST_CONF",
 		"MALLOC_ARENA_MAX", "MALLOC_ARENA_TEST", "MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_",
 		"MALLOC_PERTURB_", "MALLOC_TOP_PAD_", "MALLOC_TRIM_THRESHOLD_"}
@@ -433,6 +450,7 @@ func TestContract(t *testing.T) {
 // not its owner.
 func TestAsAppBindsFreely(t *testing.T) {
 	requireLandlock(t)
+	setSocketRoot(t)
 	dir := appDir(t, map[string]string{".env": "REVERSE_BIN_COMMAND=./srv\n"})
 	for command, wantBinds := range map[string]bool{"": true, "sh": false} {
 		var cmd []string
@@ -510,6 +528,7 @@ func TestPlanInvariants(t *testing.T) {
 					fs := maps.Clone(files)
 					fs[".env"] += s.env + "SECRET=s3cr3t-value\n"
 					dir := appDir(t, fs)
+					useTCP(t)
 					setStaticRoot(t)
 					a, err := plan(context.Background(), dir, "", true, nil, false)
 					if (err != nil) != wantErr {
@@ -722,16 +741,13 @@ func TestStaticConfig(t *testing.T) {
 	}
 }
 
-// TestUprootServesTCPAppsOnSocketDir: with uproot packaged, an app with no
-// TCP config runs under uproot -p '*:DIR/', DIR private to the app and the
+// TestUprootServesTCPAppsOnSocketDir: by default, an app with no TCP config
+// runs under resocket-uproot -p '*:DIR/', DIR private to the app and the
 // only extra write grant, Caddy proxying to unix/DIR/, and no TCP port granted
 // beyond kernel-picked ones. An explicit port keeps plain TCP.
 func TestUprootServesTCPAppsOnSocketDir(t *testing.T) {
 	requireLandlock(t)
-	setStaticRoot(t)
-	oldU, oldR := uprootPath, socketRoot
-	uprootPath, socketRoot = "/usr/lib/reverse-bin/uproot", t.TempDir()
-	t.Cleanup(func() { uprootPath, socketRoot = oldU, oldR })
+	setSocketRoot(t)
 
 	app := appDir(t, map[string]string{"main.ts": ""})
 	a, err := plan(context.Background(), app, "", true, nil, false)
@@ -751,7 +767,7 @@ func TestUprootServesTCPAppsOnSocketDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := strings.Join(a.Executable, " ")
-	wantCmd := uprootPath + " -r / --keep-env -e PATH=" + os.Getenv("PATH") + " -e HOME=" + app + "/data -e TMPDIR=data -w " + app + " -p *:" + dir + "/ -- " + deno + " serve --watch --allow-all --host 127.0.0.1 --port 8000 main.ts"
+	wantCmd := "/usr/lib/reverse-bin/resocket-uproot -r / --keep-env -e PATH=" + os.Getenv("PATH") + " -e HOME=" + app + "/data -e TMPDIR=data -w " + app + " -p *:" + dir + "/ -- " + deno + " serve --watch --allow-all --host 127.0.0.1 --port 8000 main.ts"
 	if !strings.Contains(argv, wantCmd) {
 		t.Fatalf("command %q lacks %q", argv, wantCmd)
 	}

@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			panic(err)
 		}
-		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath, "sshAgeKeyFile": &sshAgeKeyFile, "isolationFile": &isolationFile}
+		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "uprootPath": &uprootPath, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath, "sshAgeKeyFile": &sshAgeKeyFile, "isolationFile": &isolationFile}
 		for line := range strings.Lines(string(data)) {
 			k, v, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
 			*vars[k] = v
@@ -75,12 +75,12 @@ func linkDetector(t *testing.T, vars map[string]string) (bin, rbssh string) {
 	return bin, rbssh
 }
 
-// buildBinary returns the detector as packaged, with test paths, plus an
-// rb-ssh symlink to it.
+// buildBinary returns the detector with test paths and the TCP build-time
+// opt-out (these tests don't need resocket-uproot), plus an rb-ssh symlink.
 func buildBinary(t *testing.T, appsRoot string) (bin, rbssh string) {
 	t.Helper()
 	requireLandrun(t)
-	return linkDetector(t, map[string]string{"staticRoot": t.TempDir(), "sshAppsRoot": appsRoot, "sshPath": os.Getenv("PATH"), "isolationFile": isolationFile})
+	return linkDetector(t, map[string]string{"staticRoot": t.TempDir(), "uprootPath": "", "sshAppsRoot": appsRoot, "sshPath": os.Getenv("PATH"), "isolationFile": isolationFile})
 }
 
 // forEachIsolation runs f in a subtest per isolation mode.

@@ -16,7 +16,9 @@ reverse-bin-detector [--public-host=HOST] --as-app[-dev] APP_DIR -- CMD...  # ru
 | static | `index.html` or `dist/index.html` | `reverse-bin-caddy run`, a file server on `/run/reverse-bin/static-apps/app-<hash>/reverse-bin.sock`; dot paths (`.env`, `.git/`) answer 404, except `/.well-known/` |
 | binary | otherwise, an executable at the top of the app dir; of several, the one whose name (before its first dot, or whole) is closest to the dir name by edit distance; a tie is an error | `./<executable>`, listening on `$REVERSE_BIN_HOST:$REVERSE_BIN_PORT` |
 
-Apps listen on TCP: they get `REVERSE_BIN_HOST` and `REVERSE_BIN_PORT` (a free loopback port unless they set it). With `SOCKET_PATH` (relative, inside the app dir) an app listens on that unix socket instead. The detector creates a socket's directory, and the launched command removes a stale socket first. Deno apps stay on TCP: on a unix socket `deno serve` hands them `req.url` as `http+unix://…`, whose origin is `"null"`, which breaks links and auth.
+Apps without listener overrides get `REVERSE_BIN_HOST=127.0.0.1` and `REVERSE_BIN_PORT=8000`. They listen on TCP as usual inside `/usr/lib/reverse-bin/resocket-uproot`, which maps fixed ports to `/run/reverse-bin/apps/app-<hash>/<port>.sock`. This preserves HTTP request URLs in Deno, unlike listening on a Unix socket directly. Caddy needs a reverse-bin plugin with socket-directory upstream support.
+
+Setting `REVERSE_BIN_HOST`, `REVERSE_BIN_PORT`, or additional `REVERSE_BIN_BIND_TCP` ports keeps normal TCP (a free loopback port unless configured). For builds without the fork or a compatible plugin, use `go build -ldflags '-X main.uprootPath=' .` to keep TCP. With `SOCKET_PATH` (relative, inside the app dir), an app listens on that Unix socket directly instead; the detector creates its directory and the launched command removes a stale socket first. Deno does not support `SOCKET_PATH`.
 
 ## App configuration
 
@@ -25,8 +27,8 @@ The app's `.env`, or `secrets.enc.json` decrypted by sops (age key from `SOPS_AG
 | Key | Meaning | Default |
 |---|---|---|
 | `REVERSE_BIN_COMMAND` | Shell command instead of the detected kind | — |
-| `REVERSE_BIN_HOST`, `REVERSE_BIN_PORT` | TCP address to listen on | `127.0.0.1`, a free port |
-| `SOCKET_PATH` | Unix socket to listen on instead | TCP |
+| `REVERSE_BIN_HOST`, `REVERSE_BIN_PORT` | Use normal TCP with this listen address | `127.0.0.1`, `8000` with mapping or a free TCP port without it |
+| `SOCKET_PATH` | Unix socket to listen on directly instead | unset |
 | `REVERSE_BIN_HEALTH_PATH` | Opt-in HTTP readiness request path; empty: ready once it accepts a connection | empty |
 | `REVERSE_BIN_HEALTH_METHOD` | Method for the opt-in request | `HEAD` |
 | `REVERSE_BIN_HEALTH_STATUS` | Status the opt-in request must answer, `200` or `2xx` | any response |

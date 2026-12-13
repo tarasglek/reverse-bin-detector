@@ -23,10 +23,9 @@ var (
 	buildDate  = "unknown"
 	staticRoot = "/run/reverse-bin/static-apps"
 	socketRoot = "/run/reverse-bin/apps"
-	// uprootPath, when set, serves TCP apps on Unix sockets: the app listens
-	// on any port and uproot -p '*:DIR/' binds DIR/PORT.sock instead. Empty
-	// keeps TCP; the packaged uproot must support -p '*:DIR/'.
-	uprootPath    = ""
+	// resocket-uproot maps TCP listeners to DIR/PORT.sock. Link with
+	// -X main.uprootPath= to keep TCP on builds without the fork or dir mode.
+	uprootPath    = "/usr/lib/reverse-bin/resocket-uproot"
 	sshAppsRoot   = "/var/lib/reverse-bin/apps"
 	sshPath       = "/usr/lib/reverse-bin:/usr/bin:/bin"
 	sshAgeKeyFile = "/var/lib/reverse-bin/keys/age.key"
