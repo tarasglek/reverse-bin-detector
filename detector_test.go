@@ -70,10 +70,11 @@ func TestKinds(t *testing.T) {
 		files map[string]string
 		want  []string // "" entries are not compared (ports, socket paths)
 	}{
-		"explicit beats all":            {map[string]string{".env": "REVERSE_BIN_COMMAND=./run\n", "main.ts": ""}, []string{"sh", "-c", "./run"}},
-		"deno beats static":             {map[string]string{"main.ts": "", "index.html": ""}, []string{"deno", "serve", "--watch", "--allow-all", "--host", "127.0.0.1", "--port", "", "main.ts"}},
-		"main.py is not an entry point": {map[string]string{"main.py*": "", "index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
-		"dist":                          {map[string]string{"dist/index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
+		"explicit beats all":       {map[string]string{".env": "REVERSE_BIN_COMMAND=./run\n", "main.ts": ""}, []string{"sh", "-c", "./run"}},
+		"deno beats static":        {map[string]string{"main.ts": "", "index.html": ""}, []string{"deno", "serve", "--watch", "--allow-all", "--host", "127.0.0.1", "--port", "", "main.ts"}},
+		"static beats executables": {map[string]string{"main.py*": "", "index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
+		"executable, last resort":  {map[string]string{"server*": "", "README": "", "data/x*": ""}, []string{"./server"}},
+		"dist":                     {map[string]string{"dist/index.html": ""}, []string{"sh", "-c", staticServer, "sh", ""}},
 	} {
 		a, err := planOf(t, appDir(t, tc.files))
 		if err != nil {
@@ -91,6 +92,46 @@ func TestKinds(t *testing.T) {
 	}
 	if _, err := planOf(t, t.TempDir()); err == nil || !strings.Contains(err.Error(), "no entry point") {
 		t.Errorf("empty dir: err = %v, want no entry point", err)
+	}
+}
+
+// TestPickExecutable pins which executable a binary app runs: the one closest
+// to the app dir's name, by its name before the first dot or its whole name;
+// hidden and non-executable files and subdirectories never count, and a tie
+// fails instead of guessing.
+func TestPickExecutable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  string // "" with wantErr: the error must name the tie
+	}{
+		"closest stem wins":       {map[string]string{"myapp.x86_64*": "", "migrate*": ""}, "myapp.x86_64"},
+		"case-insensitive":        {map[string]string{"MyApp*": "", "tool*": ""}, "MyApp"},
+		"whole name can be close": {map[string]string{"my.app*": "", "zzzzz*": ""}, "my.app"},
+		"only executables":        {map[string]string{"myapp": "", "other*": ""}, "other"},
+		"hidden skipped":          {map[string]string{".myapp*": "", "other*": ""}, "other"},
+		"subdirs skipped":         {map[string]string{"myapp/x*": "", "other*": ""}, "other"},
+	} {
+		parent := appDir(t, nil)
+		dir := filepath.Join(parent, "myapp")
+		for f, content := range tc.files {
+			mode := os.FileMode(0o644)
+			if before, ok := strings.CutSuffix(f, "*"); ok {
+				f, mode = before, 0o755
+			}
+			writeFile(t, filepath.Join(dir, f), content, mode)
+		}
+		if got, err := pickExecutable(dir); err != nil || got != tc.want {
+			t.Errorf("%s: got %q, %v; want %q", name, got, err, tc.want)
+		}
+	}
+	// A tie between equally close names is an error naming both.
+	dir := filepath.Join(appDir(t, map[string]string{"myapp/qq.sh*": "", "myapp/zzzzz*": ""}), "myapp")
+	if got, err := pickExecutable(dir); err == nil || !strings.Contains(err.Error(), "qq.sh, zzzzz") {
+		t.Errorf("tie: got %q, %v; want an error naming qq.sh, zzzzz", got, err)
+	}
+	// Nothing executable: no binary app.
+	if got, err := pickExecutable(appDir(t, map[string]string{"notes.txt": ""})); err != nil || got != "" {
+		t.Errorf("none: got %q, %v; want \"\"", got, err)
 	}
 }
 

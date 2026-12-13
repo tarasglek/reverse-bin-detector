@@ -14,6 +14,7 @@ reverse-bin-detector [--public-host=HOST] --as-app[-dev] APP_DIR -- CMD...  # ru
 | explicit | `REVERSE_BIN_COMMAND` | `sh -c "$REVERSE_BIN_COMMAND"` |
 | deno | `main.ts` | `deno serve --watch --allow-all --host $REVERSE_BIN_HOST --port $REVERSE_BIN_PORT main.ts` |
 | static | `index.html` or `dist/index.html` | `reverse-bin-caddy run`, a file server on `/run/reverse-bin/static-apps/app-<hash>/reverse-bin.sock`; dot paths (`.env`, `.git/`) answer 404, except `/.well-known/` |
+| binary | otherwise, an executable at the top of the app dir; of several, the one whose name (before its first dot, or whole) is closest to the dir name by edit distance; a tie is an error | `./<executable>`, listening on `$REVERSE_BIN_HOST:$REVERSE_BIN_PORT` |
 
 Apps listen on TCP: they get `REVERSE_BIN_HOST` and `REVERSE_BIN_PORT` (a free loopback port unless they set it). With `SOCKET_PATH` (relative, inside the app dir) an app listens on that unix socket instead. The detector creates a socket's directory, and the launched command removes a stale socket first. Deno apps stay on TCP: on a unix socket `deno serve` hands them `req.url` as `http+unix://…`, whose origin is `"null"`, which breaks links and auth.
 

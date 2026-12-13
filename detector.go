@@ -59,6 +59,7 @@ const (
 	explicitApp kind = "explicit"
 	denoApp     kind = "deno"
 	staticApp   kind = "static"
+	binaryApp   kind = "binary"
 )
 
 // preSandboxEnv is glibc's UNSECURE_ENVVARS (sysdeps/generic/unsecvars.h,
@@ -112,7 +113,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	if err := setPublicHost(env, publicHost); err != nil {
 		return App{}, err
 	}
-	k, root, err := detectKind(appDir, env)
+	k, entry, err := detectKind(appDir, env)
 	if err != nil {
 		return App{}, err
 	}
@@ -160,7 +161,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		// The static sandbox has no network grant, so it serves a unix socket
 		// in a directory of its own. Caddy's file server removes a stale one.
 		a.ReverseProxyTo = "unix/" + filepath.Join(socketDir, "reverse-bin.sock")
-		config, err := staticConfig(a.ReverseProxyTo, root)
+		config, err := staticConfig(a.ReverseProxyTo, entry)
 		if err != nil {
 			return App{}, err
 		}
@@ -186,7 +187,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 		// Removed inside the launched command: after reverse-bin's
 		// single-instance claim, so never another copy's live socket.
-		fallback = append([]string{"sh", "-c", `rm -f -- "$SOCKET_PATH" && exec "$@"`, "sh"}, kindCommand(k, env)...)
+		fallback = append([]string{"sh", "-c", `rm -f -- "$SOCKET_PATH" && exec "$@"`, "sh"}, kindCommand(k, env, entry)...)
 	case uprootPath != "" && command == nil && !hasHost && !hasPort && len(bindTCP) == 0:
 		// The app listens on TCP as usual; uproot turns each listen on port N
 		// into socketDir/N.sock and Caddy proxies to the first that accepts.
@@ -199,7 +200,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		env[KeyReverseBinHost], env[KeyReverseBinPort] = "127.0.0.1", "8000"
 		env["UPROOT_TMP_DIR"] = filepath.Join(socketDir, "tmp")
 		a.ReverseProxyTo = "unix/" + socketDir + "/"
-		fallback = kindCommand(k, env) // wrapped in uproot once env is final
+		fallback = kindCommand(k, env, entry) // wrapped in uproot once env is final
 		useUproot = true
 	default:
 		host := cmp.Or(env[KeyReverseBinHost], "127.0.0.1")
@@ -220,7 +221,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 		a.ReverseProxyTo = net.JoinHostPort(dialHost, port)
 		bindTCP = append([]string{port}, bindTCP...)
-		fallback = kindCommand(k, env)
+		fallback = kindCommand(k, env, entry)
 		publish = port
 	}
 	if gvx {
@@ -380,9 +381,13 @@ func staticConfig(listen, root string) (string, error) {
 	return string(b), err
 }
 
-func kindCommand(k kind, env map[string]string) []string {
-	if k == denoApp {
+// kindCommand is the command for kind k; entry is a binary app's executable.
+func kindCommand(k kind, env map[string]string, entry string) []string {
+	switch k {
+	case denoApp:
 		return []string{"deno", "serve", "--watch", "--allow-all", "--host", env[KeyReverseBinHost], "--port", env[KeyReverseBinPort], "main.ts"}
+	case binaryApp:
+		return []string{"./" + entry}
 	}
 	return []string{"sh", "-c", env[KeyReverseBinCommand]}
 }
@@ -393,7 +398,8 @@ func setDefault(env map[string]string, k, v string) {
 	}
 }
 
-// detectKind returns the app's kind, and for static apps the root to serve.
+// detectKind returns the app's kind, and for static apps the root to serve,
+// for binary apps the executable.
 func detectKind(appDir string, env map[string]string) (kind, string, error) {
 	if env[KeyReverseBinCommand] != "" {
 		return explicitApp, "", nil
@@ -411,7 +417,79 @@ func detectKind(appDir string, env map[string]string) (kind, string, error) {
 			return c.kind, c.root, err
 		}
 	}
-	return "", "", fmt.Errorf("no entry point (%s, main.ts, index.html or dist/index.html) in %s", KeyReverseBinCommand, appDir)
+	exe, err := pickExecutable(appDir)
+	if err != nil || exe != "" {
+		return binaryApp, exe, err
+	}
+	return "", "", fmt.Errorf("no entry point (%s, main.ts, index.html, dist/index.html or an executable) in %s", KeyReverseBinCommand, appDir)
+}
+
+// pickExecutable returns the executable file at the top of appDir whose name
+// is closest to appDir's (edit distance, case-insensitive, of the name before
+// its first dot or of the whole name, whichever is smaller), or "" if there
+// is none. Hidden files are skipped. A tie is an error, not a guess.
+func pickExecutable(appDir string) (string, error) {
+	root, err := os.OpenRoot(appDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return "", err
+	}
+	names, err := f.Readdirnames(-1)
+	f.Close()
+	if err != nil {
+		return "", err
+	}
+	want := strings.ToLower(filepath.Base(filepath.Clean(appDir)))
+	best, bestDist, tied := "", 0, []string(nil)
+	for _, name := range slices.Sorted(slices.Values(names)) {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		st, err := root.Stat(name) // a symlink out of appDir is an error
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", name, err)
+		}
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		lower := strings.ToLower(name)
+		stem, _, _ := strings.Cut(lower, ".")
+		d := min(editDistance(stem, want), editDistance(lower, want))
+		switch {
+		case best == "" || d < bestDist:
+			best, bestDist, tied = name, d, []string{name}
+		case d == bestDist:
+			tied = append(tied, name)
+		}
+	}
+	if len(tied) > 1 {
+		return "", fmt.Errorf("executables %s are equally close to %q; set %s", strings.Join(tied, ", "), want, KeyReverseBinCommand)
+	}
+	return best, nil
+}
+
+// editDistance is the Levenshtein distance between a and b, by byte.
+func editDistance(a, b string) int {
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diag := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			diag, row[j] = row[j], min(row[j]+1, row[j-1]+1, diag+cost)
+		}
+	}
+	return row[len(b)]
 }
 
 // isFile stats through os.Root: a symlink out of appDir is an error.
