@@ -27,9 +27,9 @@ The app's `.env`, or `secrets.enc.json` decrypted by sops (age key from `SOPS_AG
 | `REVERSE_BIN_COMMAND` | Shell command instead of the detected kind | — |
 | `REVERSE_BIN_HOST`, `REVERSE_BIN_PORT` | TCP address to listen on | `127.0.0.1`, a free port |
 | `SOCKET_PATH` | Unix socket to listen on instead | TCP |
-| `REVERSE_BIN_HEALTH_PATH` | Readiness request path; empty: ready once it accepts a connection | `/` |
-| `REVERSE_BIN_HEALTH_METHOD` | Its method | `HEAD` |
-| `REVERSE_BIN_HEALTH_STATUS` | Status it must answer, `200` or `2xx` | any response |
+| `REVERSE_BIN_HEALTH_PATH` | Opt-in HTTP readiness request path; empty: ready once it accepts a connection | empty |
+| `REVERSE_BIN_HEALTH_METHOD` | Method for the opt-in request | `HEAD` |
+| `REVERSE_BIN_HEALTH_STATUS` | Status the opt-in request must answer, `200` or `2xx` | any response |
 | `REVERSE_BIN_PUBLIC_HOST` | Public host the app is served at over https; overrides `--public-host` | from Caddy |
 | `REVERSE_BIN_BIND_TCP` | Fixed TCP ports or ranges the app may also bind, e.g. `9229,32000-32768` (`0` is accepted and changes nothing) | — |
 

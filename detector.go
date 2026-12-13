@@ -117,10 +117,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	if err != nil {
 		return App{}, err
 	}
-	a := App{WorkingDirectory: appDir, HealthPath: "/", HealthMethod: strings.ToUpper(env[KeyReverseBinHealthMethod])}
-	if path, ok := env[KeyReverseBinHealthPath]; ok {
-		a.HealthPath = path // empty: ready once it accepts a connection
-	}
+	a := App{WorkingDirectory: appDir, HealthPath: env[KeyReverseBinHealthPath], HealthMethod: strings.ToUpper(env[KeyReverseBinHealthMethod])}
 	if s := env[KeyReverseBinHealthStatus]; s != "" {
 		if a.HealthStatus, err = strconv.Atoi(strings.TrimSuffix(s, "xx")); err != nil {
 			return App{}, fmt.Errorf("%s: want a code like 200 or a class like 2xx, got %q", KeyReverseBinHealthStatus, s)

@@ -207,8 +207,8 @@ func TestTransport(t *testing.T) {
 }
 
 // TestEnvAndHealth pins what the app gets: its env file, defaults it did not
-// set, the public host (the app's own wins), and the health fields: path "/"
-// by default, empty REVERSE_BIN_HEALTH_PATH for connect-only.
+// set, the public host (the app's own wins), and connect-only readiness
+// unless the app supplies a health path.
 func TestEnvAndHealth(t *testing.T) {
 	dir := appDir(t, map[string]string{"main.ts": "", ".env": "A='x y'\n# c\nHOME=/h\nREVERSE_BIN_HEALTH_METHOD=get\nREVERSE_BIN_HEALTH_STATUS=2xx\n"})
 	setStaticRoot(t)
@@ -221,8 +221,8 @@ func TestEnvAndHealth(t *testing.T) {
 			t.Errorf("env %s = %q, want %q", k, got, want)
 		}
 	}
-	if a.HealthPath != "/" || a.HealthMethod != "GET" || a.HealthStatus != 2 {
-		t.Errorf("health %q %q %d, want / GET 2", a.HealthPath, a.HealthMethod, a.HealthStatus)
+	if a.HealthPath != "" || a.HealthMethod != "GET" || a.HealthStatus != 2 {
+		t.Errorf("health path %q method %q status %d, want empty path, GET, 2", a.HealthPath, a.HealthMethod, a.HealthStatus)
 	}
 	writeFile(t, filepath.Join(dir, ".env"), "REVERSE_BIN_HEALTH_PATH=\nREVERSE_BIN_PUBLIC_HOST=own.test\n", 0o644)
 	a, _ = plan(context.Background(), dir, "flag.test", false, nil, false)
