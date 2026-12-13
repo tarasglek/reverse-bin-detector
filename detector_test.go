@@ -658,3 +658,53 @@ func TestStaticConfig(t *testing.T) {
 		}
 	}
 }
+
+// TestUprootServesTCPAppsOnSocketDir: with uproot packaged, an app with no
+// TCP config runs under uproot -p '*:DIR/', DIR private to the app and the
+// only extra write grant, Caddy proxying to unix/DIR/, and no TCP port granted
+// beyond kernel-picked ones. An explicit port keeps plain TCP.
+func TestUprootServesTCPAppsOnSocketDir(t *testing.T) {
+	requireLandlock(t)
+	setStaticRoot(t)
+	oldU, oldR := uprootPath, socketRoot
+	uprootPath, socketRoot = "/usr/lib/reverse-bin/uproot", t.TempDir()
+	t.Cleanup(func() { uprootPath, socketRoot = oldU, oldR })
+
+	app := appDir(t, map[string]string{"main.ts": ""})
+	a, err := plan(context.Background(), app, "", true, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := strings.TrimSuffix(strings.TrimPrefix(a.ReverseProxyTo, "unix/"), "/")
+	if a.ReverseProxyTo != "unix/"+dir+"/" || filepath.Dir(dir) != socketRoot {
+		t.Fatalf("upstream = %q, want unix/<dir under %s>/", a.ReverseProxyTo, socketRoot)
+	}
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("socket dir %s not private (0700): %v", dir, err)
+	}
+	argv := strings.Join(a.Executable, " ")
+	wantCmd := uprootPath + " -r / --keep-env -e PATH=" + os.Getenv("PATH") + " -e HOME=" + app + "/data -e TMPDIR=data -w " + app + " -p *:" + dir + "/ -- /bin/sh -c exec \"$@\" sh deno serve --watch --allow-all --host 127.0.0.1 --port 8000 main.ts"
+	if !strings.Contains(argv, wantCmd) {
+		t.Fatalf("command %q lacks %q", argv, wantCmd)
+	}
+	var rw, bind []string
+	for i, arg := range a.Executable {
+		switch arg {
+		case "--rw":
+			rw = append(rw, a.Executable[i+1])
+		case "--bind-tcp":
+			bind = append(bind, a.Executable[i+1])
+		}
+	}
+	if !slices.Equal(rw, []string{"/dev", dir}) || !slices.Equal(bind, []string{"0"}) {
+		t.Fatalf("writable = %q (want /dev %s), bind-tcp = %q (want 0)", rw, dir, bind)
+	}
+	if env := appEnv(a); env["UPROOT_TMP_DIR"] != dir+"/tmp" {
+		t.Fatalf("UPROOT_TMP_DIR = %q, want %s/tmp", env["UPROOT_TMP_DIR"], dir)
+	}
+
+	tcp, err := plan(context.Background(), appDir(t, map[string]string{"main.ts": "", ".env": "REVERSE_BIN_PORT=9123\n"}), "", true, nil, false)
+	if err != nil || tcp.ReverseProxyTo != "127.0.0.1:9123" || strings.Contains(strings.Join(tcp.Executable, " "), uprootPath) {
+		t.Fatalf("explicit port: upstream %q, uproot in command: %v (err %v)", tcp.ReverseProxyTo, strings.Contains(strings.Join(tcp.Executable, " "), uprootPath), err)
+	}
+}

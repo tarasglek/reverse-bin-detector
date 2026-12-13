@@ -18,10 +18,15 @@ import (
 // Packaged paths. Tests override them with -ldflags -X; neither the app nor
 // an SSH session can.
 var (
-	version       = "dev"
-	commit        = "unknown"
-	buildDate     = "unknown"
-	staticRoot    = "/run/reverse-bin/static-apps"
+	version    = "dev"
+	commit     = "unknown"
+	buildDate  = "unknown"
+	staticRoot = "/run/reverse-bin/static-apps"
+	socketRoot = "/run/reverse-bin/apps"
+	// uprootPath, when set, serves TCP apps on Unix sockets: the app listens
+	// on any port and uproot -p '*:DIR/' binds DIR/PORT.sock instead. Empty
+	// keeps TCP; the packaged uproot must support -p '*:DIR/'.
+	uprootPath    = ""
 	sshAppsRoot   = "/var/lib/reverse-bin/apps"
 	sshPath       = "/usr/lib/reverse-bin:/usr/bin:/bin"
 	sshAgeKeyFile = "/var/lib/reverse-bin/keys/age.key"

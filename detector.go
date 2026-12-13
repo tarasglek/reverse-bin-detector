@@ -151,6 +151,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 	}
 	var fallback []string // the app's own command
+	var useUproot bool
 	switch {
 	case k == staticApp:
 		if unix || hasHost || hasPort || len(bindTCP) > 0 {
@@ -186,6 +187,20 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		// Removed inside the launched command: after reverse-bin's
 		// single-instance claim, so never another copy's live socket.
 		fallback = append([]string{"sh", "-c", `rm -f -- "$SOCKET_PATH" && exec "$@"`, "sh"}, kindCommand(k, env)...)
+	case uprootPath != "" && command == nil && !hasHost && !hasPort && len(bindTCP) == 0:
+		// The app listens on TCP as usual; uproot turns each listen on port N
+		// into socketDir/N.sock and Caddy proxies to the first that accepts.
+		// No TCP port to pick, race for, or share with other tenants.
+		sum := sha256.Sum256([]byte(filepath.Clean(appDir)))
+		socketDir = filepath.Join(socketRoot, "app-"+hex.EncodeToString(sum[:])[:16])
+		if err := os.MkdirAll(filepath.Join(socketDir, "tmp"), 0o700); err != nil {
+			return App{}, err
+		}
+		env[KeyReverseBinHost], env[KeyReverseBinPort] = "127.0.0.1", "8000"
+		env["UPROOT_TMP_DIR"] = filepath.Join(socketDir, "tmp")
+		a.ReverseProxyTo = "unix/" + socketDir + "/"
+		fallback = kindCommand(k, env) // wrapped in uproot once env is final
+		useUproot = true
 	default:
 		host := cmp.Or(env[KeyReverseBinHost], "127.0.0.1")
 		// Caddy dials this address with the visitor's request: only loopback.
@@ -220,6 +235,14 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	setDefault(env, "TMPDIR", "data")
 	if k == denoApp {
 		env["DENO_NO_UPDATE_CHECK"] = "1"
+	}
+	if useUproot {
+		// uproot runs an absolute path, and --keep-env still resets PATH, HOME
+		// and TMPDIR (HOME=/root costs Deno 150 ms of cache-write retries):
+		// pass the app's, and let sh find the command on its PATH.
+		command = append([]string{uprootPath, "-r", "/", "--keep-env",
+			"-e", "PATH=" + env["PATH"], "-e", "HOME=" + env["HOME"], "-e", "TMPDIR=" + env["TMPDIR"],
+			"-w", appDir, "-p", "*:" + socketDir + "/", "--", "/bin/sh", "-c", `exec "$@"`, "sh"}, command...)
 	}
 	names := slices.Sorted(maps.Keys(env))
 	for _, name := range names {
