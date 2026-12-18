@@ -70,8 +70,8 @@ const (
 // allocator. Before the sandbox only unshare runs glibc with the app's env
 // (landrun is static Go); it calls setlocale, gettext and getpwuid (so NSS
 // loads, hence NIS_PATH), but no resolver, time-zone or temporary-file
-// function. Under gvx the detector (supervising) and rungvx, static Go at
-// absolute paths, also run with it.
+// function. Under gvx rungvx, static Go at an absolute path, also runs
+// with it.
 var preSandboxEnv = []string{
 	"GCONV_PATH", "GETCONF_DIR", "GLIBC_TUNABLES", "LOCPATH", "MALLOC_TRACE", "NIS_PATH", "NLSPATH",
 }
@@ -256,6 +256,8 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 			if rungvx, err = absLookPath("rungvx"); err != nil {
 				return App{}, err
 			}
+			// landrun execs it: wherever it is installed (make rungvx: GOPATH).
+			p.readOnlyExec = append(p.readOnlyExec, rungvx)
 			// rungvx maps executables from its cache: not on /run, which
 			// is noexec. The service user's cache, out of the guest's reach.
 			userCache, err := os.UserCacheDir()
@@ -281,14 +283,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 		a.Executable = Command(p, names, command)
 		a.Executable[0] = landrun
-		switch {
-		case gvx:
-			self, err := selfPath()
-			if err != nil {
-				return App{}, err
-			}
-			a.Executable = append([]string{self, gvxSuperviseFlag, rungvx, filepath.Join(socketDir, "ctl.sock"), "--"}, a.Executable...)
-		case isolation == isolateUnshare:
+		if isolation == isolateUnshare {
 			unshare, err := absLookPath("unshare")
 			if err != nil {
 				return App{}, err
@@ -298,15 +293,6 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		a.isolation = isolation
 	}
 	return a, nil
-}
-
-// selfPath is the detector's absolute path, as invoked: tests link it under
-// the packaged name.
-func selfPath() (string, error) {
-	if filepath.IsAbs(os.Args[0]) {
-		return os.Args[0], nil
-	}
-	return os.Executable()
 }
 
 // appSocketDir returns a private directory of the app's own under staticRoot

@@ -54,12 +54,12 @@ func isTerminal(fd int) bool {
 // superviseGroup runs argv in a process group of its own, kills the group
 // when argv exits, and exits with argv's status: without a PID namespace,
 // nothing else ends what the command left running. SIGINT and SIGTERM go to
-// stop; SIGHUP SIGKILLs the group. rb-ssh's parent death signal
+// the group; SIGHUP SIGKILLs it. rb-ssh's parent death signal
 // (dieWithParent) becomes SIGHUP, so a session that ends without a PTY, by
 // sshd's session process exiting, takes the group with it. If the detector
 // is SIGKILLed, argv gets SIGKILL; its children, and any that call setsid,
 // escape.
-func superviseGroup(path string, argv, env []string, stop func(pgid int, sig syscall.Signal)) error {
+func superviseGroup(path string, argv, env []string) error {
 	hup, sigs := make(chan os.Signal, 1), make(chan os.Signal, 2)
 	signal.Notify(hup, syscall.SIGHUP)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
@@ -90,7 +90,7 @@ func superviseGroup(path string, argv, env []string, stop func(pgid int, sig sys
 		case <-hup:
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		case sig := <-sigs:
-			stop(pgid, sig.(syscall.Signal))
+			_ = syscall.Kill(-pgid, sig.(syscall.Signal))
 		case <-done:
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			ws := cmd.ProcessState.Sys().(syscall.WaitStatus)
@@ -101,6 +101,3 @@ func superviseGroup(path string, argv, env []string, stop func(pgid int, sig sys
 		}
 	}
 }
-
-// killGroup is superviseGroup's stop for a plain command.
-func killGroup(pgid int, sig syscall.Signal) { _ = syscall.Kill(-pgid, sig) }

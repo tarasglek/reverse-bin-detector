@@ -13,15 +13,16 @@ LANDRUN_VERSION = v0.2.0
 landrun:
 	go install github.com/zouuup/landrun/cmd/landrun@$(LANDRUN_VERSION)
 
-# The rungvx reverse-bin-hosting ships, checked against its release's
+# The rungvx reverse-bin-hosting ships (our fork: run passes signals to the
+# guest), checked against its release's
 # SHA256SUMS, into GOPATH/bin like landrun.
-GVX_VERSION = v0.41.10052026121400
+GVX_VERSION = v0.41.10052026121400-rb.1
 GVX_ARCH = $(subst x86_64,amd64,$(subst aarch64,arm64,$(shell uname -m)))
 GVX_TAR = rungvx-$(GVX_VERSION)-linux-$(GVX_ARCH).tar.gz
 rungvx:
 	rm -rf .rungvx && mkdir .rungvx
-	cd .rungvx && curl -fsSLO https://github.com/gfire-sigs/gvx/releases/download/$(GVX_VERSION)/$(GVX_TAR) && \
-		curl -fsSLO https://github.com/gfire-sigs/gvx/releases/download/$(GVX_VERSION)/SHA256SUMS && \
+	cd .rungvx && curl -fsSLO https://github.com/tarasglek/gvx/releases/download/$(GVX_VERSION)/$(GVX_TAR) && \
+		curl -fsSLO https://github.com/tarasglek/gvx/releases/download/$(GVX_VERSION)/SHA256SUMS && \
 		grep -x "[0-9a-f]*  $(GVX_TAR)" SHA256SUMS | sha256sum -c - && tar -xzf $(GVX_TAR)
 	install -m 0755 .rungvx/rungvx-$(GVX_VERSION)-linux-$(GVX_ARCH)/rungvx "$$(go env GOPATH)/bin/rungvx"
 	rm -rf .rungvx

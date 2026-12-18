@@ -460,13 +460,12 @@ func TestPlanInvariants(t *testing.T) {
 					guest := mode == isolateGvx && !static
 					var rungvx string
 					if guest {
-						rungvx = x[2]
-						// The detector supervises landrun running rungvx, all absolute.
-						if !filepath.IsAbs(x[0]) || x[1] != gvxSuperviseFlag || filepath.Base(x[2]) != "rungvx" || !filepath.IsAbs(x[2]) ||
-							filepath.Dir(x[3]) != filepath.Dir(strings.TrimPrefix(a.ReverseProxyTo, "unix/")) || x[4] != "--" {
-							t.Fatalf("not DETECTOR %s RUNGVX CTL --: %q", gvxSuperviseFlag, x)
+						// landrun runs rungvx itself, absolute: no supervisor
+						// between reverse-bin's signals and rungvx.
+						inner := x[slices.Index(x, "--")+1:]
+						if rungvx = inner[0]; filepath.Base(rungvx) != "rungvx" || !filepath.IsAbs(rungvx) {
+							t.Fatalf("landrun does not run an absolute rungvx: %q", x)
 						}
-						x = x[5:]
 						// rungvx maps executables from its cache: never on
 						// the sockets' root (/run is noexec).
 						if c := x[slices.Index(x, "-cache-dir")+1]; strings.HasPrefix(c, staticRoot) {

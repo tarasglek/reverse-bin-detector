@@ -1,16 +1,12 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 )
 
 // Isolation modes, chosen per host by the operator in isolationFile.
@@ -48,10 +44,6 @@ func readIsolation() (string, error) {
 	}
 }
 
-// gvxSuperviseFlag starts a served gvx app: DETECTOR --gvx-supervise RUNGVX
-// CTL -- ARGV (superviseGvx).
-const gvxSuperviseFlag = "--gvx-supervise"
-
 // gvxGuestSocket is where a SOCKET_PATH app listens in the guest: a tmpfs,
 // since gVisor cannot create sockets in a host directory.
 const gvxGuestSocket = "/run/reverse-bin/app.sock"
@@ -61,7 +53,8 @@ const gvxGuestSocket = "/run/reverse-bin/app.sock"
 // read-write at the same paths, so the app's env stays valid. The guest
 // cannot create sockets or fifos in data/. Env passes by
 // name. The guest's own network stack serves publish (unix:HOST:GUEST) on
-// socketDir/app.sock; socketDir/ctl.sock controls it (superviseGvx).
+// socketDir/app.sock. rungvx passes the first SIGINT or SIGTERM to the
+// guest's PID 1, the app, and waits for it; a second one kills the guest.
 func gvxCommand(rungvx, appDir, socketDir, cache string, data bool, names []string, publish string, command []string) ([]string, error) {
 	sh, err := filepath.EvalSymlinks("/bin/sh")
 	if err != nil {
@@ -69,10 +62,8 @@ func gvxCommand(rungvx, appDir, socketDir, cache string, data bool, names []stri
 	}
 	// Host symlinks resolve in the guest, so links into dirs it lacks fail.
 	ro := ",readonly,symlinks=host,perms=host"
-	// Not privileged: no raw sockets, no setuid in the guest. The control
-	// socket only stops the guest.
-	argv := []string{rungvx, "run", "-cache-dir", cache, "--host-ca-certs", "--user=host",
-		"--privileged=false", "-control-disable", "exec"}
+	// Not privileged: no raw sockets, no setuid in the guest.
+	argv := []string{rungvx, "run", "-cache-dir", cache, "--host-ca-certs", "--user=host", "--privileged=false"}
 	for _, d := range append(hostDirs("/usr", "/lib", "/lib64", "/etc/alternatives"), appDir) {
 		argv = append(argv, "--mount", "type=bind,src="+d+",dst="+d+ro)
 	}
@@ -90,27 +81,9 @@ func gvxCommand(rungvx, appDir, socketDir, cache string, data bool, names []stri
 	}
 	// The guest's /bin holds the -bin executable, so no host /bin bind.
 	argv = append(argv, "-v", sh+":/bin/sh:ro", "--tmpfs", filepath.Dir(gvxGuestSocket),
-		"-S", filepath.Join(socketDir, "ctl.sock"), "-p", "unix:"+filepath.Join(socketDir, "app.sock")+":"+publish, "-w", appDir)
+		"-p", "unix:"+filepath.Join(socketDir, "app.sock")+":"+publish, "-w", appDir)
 	for _, name := range names {
 		argv = append(argv, "-e", name)
 	}
 	return append(append(argv, "-bin", sh, "--", "-c", `exec "$@"`, "sh"), command...), nil
-}
-
-// superviseGvx runs argv (landrun running rungvx with control socket ctl)
-// under superviseGroup. A signal to rungvx would end the guest without
-// passing it on, so INT and TERM go to every guest process through ctl.
-func superviseGvx(rungvx, ctl string, argv []string) error {
-	path, err := exec.LookPath(argv[0])
-	if err != nil {
-		return err
-	}
-	return superviseGroup(path, argv, os.Environ(), func(pgid int, sig syscall.Signal) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		// Before rungvx listens on ctl, the guest has served nothing.
-		if exec.CommandContext(ctx, rungvx, "kill", "-S", ctl, "--all", "-s", fmt.Sprint(int(sig))).Run() != nil {
-			killGroup(pgid, syscall.SIGKILL)
-		}
-	})
 }

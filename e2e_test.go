@@ -150,8 +150,8 @@ func startApp(t *testing.T, bin, dir string) (*exec.Cmd, *http.Client) {
 // gives it: data/ writable, absolute symlinks included (uv venvs), files
 // owned by the host user;
 // the app dir read-only; another app's dir absent; reverse-bin's SIGTERM
-// reaching the app's own handler; and no rungvx left once the supervisor is
-// SIGKILLed.
+// reaching the app's own handler, its exit status passed back; and no
+// rungvx process left once rungvx is SIGKILLed.
 func TestGvxGuest(t *testing.T) {
 	setIsolation(t, isolateGvx)
 	requireRungvx(t)
@@ -192,14 +192,17 @@ http.server.ThreadingHTTPServer((os.environ["REVERSE_BIN_HOST"], int(os.environ[
 	if _, err := os.Stat(filepath.Join(dir, "data/stopped")); err != nil {
 		t.Errorf("the app's SIGTERM handler did not run: %v", err)
 	}
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("exit status %d, want the app's 0", code)
+	}
 
-	// The supervisor alone SIGKILLed (reverse_bin's last resort hits the
-	// group, which rungvx left): rungvx and the guest die with it.
+	// reverse_bin's last resort: SIGKILL. The process is rungvx itself
+	// (detector and landrun exec'd); its guest and stubs die with it.
 	cmd, _ = startApp(t, bin, dir)
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
 	if !waitFor(func() bool { return exec.Command("pgrep", "-f", "rungvx run .*"+regexp.QuoteMeta(dir)).Run() != nil }) {
-		t.Fatal("rungvx survived its SIGKILLed supervisor")
+		t.Fatal("a rungvx process survived SIGKILL")
 	}
 }
 
