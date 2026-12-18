@@ -185,7 +185,9 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		// Removed inside the launched command: after reverse-bin's
 		// single-instance claim, so never another copy's live socket.
 		fallback = append([]string{"sh", "-c", `rm -f -- "$SOCKET_PATH" && exec "$@"`, "sh"}, kindCommand(k, env, entry)...)
-	case uprootPath != "" && command == nil && !hasHost && !hasPort && len(bindTCP) == 0:
+	case uprootPath != "" && !gvx && command == nil && !hasHost && !hasPort && len(bindTCP) == 0:
+		// (Under gvx rungvx publishes the guest's port; uproot's sockets
+		// could not be created in a host dir from the guest.)
 		// The app listens on TCP as usual; uproot turns each listen on port N
 		// into socketDir/N.sock and Caddy proxies to the first that accepts.
 		// No TCP port to pick, race for, or share with other tenants.
@@ -224,6 +226,11 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	if gvx {
 		a.ReverseProxyTo = "unix/" + filepath.Join(socketDir, "app.sock")
 		bindTCP = nil // the guest's ports are its own
+		// rungvx accepts on app.sock before the app listens: only an HTTP
+		// answer means ready.
+		if _, ok := env[KeyReverseBinHealthPath]; !ok {
+			a.HealthPath = "/"
+		}
 	}
 	if !asApp {
 		command = fallback

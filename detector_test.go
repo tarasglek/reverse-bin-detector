@@ -792,3 +792,26 @@ func TestUprootServesTCPAppsOnSocketDir(t *testing.T) {
 		t.Fatalf("explicit port: upstream %q, uproot in command: %v (err %v)", tcp.ReverseProxyTo, strings.Contains(strings.Join(tcp.Executable, " "), uprootPath), err)
 	}
 }
+
+// TestGvxSkipsUproot: under gvx rungvx publishes the guest's port, and the
+// guest could not create uproot's sockets in a host dir; rungvx accepts
+// before the app listens, so readiness is an HTTP answer unless set.
+func TestGvxSkipsUproot(t *testing.T) {
+	requireLandlock(t)
+	stubRungvx(t)
+	setIsolation(t, isolateGvx)
+	setSocketRoot(t)
+	setStaticRoot(t)
+	for env, health := range map[string]string{"": "/", "REVERSE_BIN_HEALTH_PATH=\n": "", "REVERSE_BIN_HEALTH_PATH=/h\n": "/h"} {
+		a, err := plan(context.Background(), appDir(t, map[string]string{"main.ts": "", ".env": env}), "", true, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if argv := strings.Join(a.Executable, " "); strings.Contains(argv, uprootPath) || !strings.HasSuffix(a.ReverseProxyTo, "/app.sock") {
+			t.Errorf("%q: uproot or not app.sock under gvx: %s -> %s", env, argv, a.ReverseProxyTo)
+		}
+		if a.HealthPath != health {
+			t.Errorf("%q: health path %q, want %q", env, a.HealthPath, health)
+		}
+	}
+}
