@@ -748,6 +748,12 @@ func TestStaticConfig(t *testing.T) {
 func TestUprootServesTCPAppsOnSocketDir(t *testing.T) {
 	requireLandlock(t)
 	setSocketRoot(t)
+	// plan resolves the command on the app's PATH: a stub where no deno is installed (CI).
+	if _, err := exec.LookPath("deno"); err != nil {
+		bin := t.TempDir()
+		writeFile(t, filepath.Join(bin, "deno"), "#!/bin/sh\nexit 1\n", 0o755)
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	}
 
 	app := appDir(t, map[string]string{"main.ts": ""})
 	a, err := plan(context.Background(), app, "", true, nil, false)
