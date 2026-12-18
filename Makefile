@@ -16,7 +16,7 @@ landrun:
 # The rungvx reverse-bin-hosting ships (our fork: run passes signals to the
 # guest), checked against its release's
 # SHA256SUMS, into GOPATH/bin like landrun.
-GVX_VERSION = v0.41.10052026121400-rb.1
+GVX_VERSION = v0.41.10052026121400-rb.2
 GVX_ARCH = $(subst x86_64,amd64,$(subst aarch64,arm64,$(shell uname -m)))
 GVX_TAR = rungvx-$(GVX_VERSION)-linux-$(GVX_ARCH).tar.gz
 rungvx:
