@@ -70,7 +70,8 @@ const (
 // allocator. Before the sandbox only unshare runs glibc with the app's env
 // (landrun is static Go); it calls setlocale, gettext and getpwuid (so NSS
 // loads, hence NIS_PATH), but no resolver, time-zone or temporary-file
-// function.
+// function. Under gvx the detector (supervising) and rungvx, static Go at
+// absolute paths, also run with it.
 var preSandboxEnv = []string{
 	"GCONV_PATH", "GETCONF_DIR", "GLIBC_TUNABLES", "LOCPATH", "MALLOC_TRACE", "NIS_PATH", "NLSPATH",
 }
@@ -102,6 +103,11 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		if strings.HasPrefix(k, "LD_") || slices.Contains(preSandboxEnv, k) {
 			return App{}, fmt.Errorf("%s would act before the sandbox; set it in the launch command instead", k)
 		}
+		// rungvx reads these (volume dir, debug log, control socket) outside
+		// the guest, under gvx isolation.
+		if strings.HasPrefix(k, "GVX_") {
+			return App{}, fmt.Errorf("%s would configure the gvx sandbox; set it in the launch command instead", k)
+		}
 	}
 	if err := setPublicHost(env, publicHost); err != nil {
 		return App{}, err
@@ -129,7 +135,21 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 	if err != nil {
 		return App{}, err
 	}
-	var socketDir string
+	asApp := command != nil
+	// gvx isolates tenant code that serves; static apps and --as-app
+	// sessions get landrun alone.
+	gvx := isolation == isolateGvx && k != staticApp && !asApp
+	if isolation == isolateGvx && !gvx {
+		isolation = isolateLandrun
+	}
+	var socketDir, publish string
+	if gvx || k == staticApp {
+		// Caddy dials a socket served here: by Caddy's file server, or
+		// rungvx publishing the guest's listener.
+		if socketDir, err = appSocketDir(appDir); err != nil {
+			return App{}, err
+		}
+	}
 	var fallback []string // the app's own command
 	switch {
 	case k == staticApp:
@@ -138,11 +158,6 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 		// The static sandbox has no network grant, so it serves a unix socket
 		// in a directory of its own. Caddy's file server removes a stale one.
-		sum := sha256.Sum256([]byte(filepath.Clean(appDir)))
-		socketDir = filepath.Join(staticRoot, "app-"+hex.EncodeToString(sum[:])[:16])
-		if err := os.MkdirAll(socketDir, 0o700); err != nil {
-			return App{}, err
-		}
 		a.ReverseProxyTo = "unix/" + filepath.Join(socketDir, "reverse-bin.sock")
 		config, err := staticConfig(a.ReverseProxyTo, root)
 		if err != nil {
@@ -158,6 +173,9 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 			return App{}, err
 		}
 		a.ReverseProxyTo = "unix/" + path
+		if gvx {
+			env[KeySocketPath], publish = gvxGuestSocket, "unix:"+gvxGuestSocket
+		}
 		// Removed inside the launched command: after reverse-bin's
 		// single-instance claim, so never another copy's live socket.
 		fallback = append([]string{"sh", "-c", `rm -f -- "$SOCKET_PATH" && exec "$@"`, "sh"}, kindCommand(k, env)...)
@@ -181,8 +199,12 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		a.ReverseProxyTo = net.JoinHostPort(dialHost, port)
 		bindTCP = append([]string{port}, bindTCP...)
 		fallback = kindCommand(k, env)
+		publish = port
 	}
-	asApp := command != nil
+	if gvx {
+		a.ReverseProxyTo = "unix/" + filepath.Join(socketDir, "app.sock")
+		bindTCP = nil // the guest's ports are its own
+	}
 	if !asApp {
 		command = fallback
 	}
@@ -222,6 +244,16 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		if err != nil {
 			return App{}, err
 		}
+		var rungvx string
+		if gvx {
+			if rungvx, err = absLookPath("rungvx"); err != nil {
+				return App{}, err
+			}
+			data, err := os.Stat(filepath.Join(appDir, "data")) // RuntimePolicy refused a symlink
+			if command, err = gvxCommand(rungvx, appDir, socketDir, err == nil && data.IsDir(), names, publish, command); err != nil {
+				return App{}, err
+			}
+		}
 		if isolation == isolateUnshare {
 			// sh, not the app, is PID 1 of the namespace: PID 1 ignores
 			// signals it has no handler for, so most apps would never see
@@ -231,7 +263,14 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 		a.Executable = Command(p, names, command)
 		a.Executable[0] = landrun
-		if isolation == isolateUnshare {
+		switch {
+		case gvx:
+			self, err := selfPath()
+			if err != nil {
+				return App{}, err
+			}
+			a.Executable = append([]string{self, gvxSuperviseFlag, rungvx, filepath.Join(socketDir, "ctl.sock"), "--"}, a.Executable...)
+		case isolation == isolateUnshare:
 			unshare, err := absLookPath("unshare")
 			if err != nil {
 				return App{}, err
@@ -241,6 +280,23 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		a.isolation = isolation
 	}
 	return a, nil
+}
+
+// selfPath is the detector's absolute path, as invoked: tests link it under
+// the packaged name.
+func selfPath() (string, error) {
+	if filepath.IsAbs(os.Args[0]) {
+		return os.Args[0], nil
+	}
+	return os.Executable()
+}
+
+// appSocketDir returns a private directory of the app's own under staticRoot
+// for sockets the sandbox serves.
+func appSocketDir(appDir string) (string, error) {
+	sum := sha256.Sum256([]byte(filepath.Clean(appDir)))
+	dir := filepath.Join(staticRoot, "app-"+hex.EncodeToString(sum[:])[:16])
+	return dir, os.MkdirAll(dir, 0o700)
 }
 
 // absLookPath finds a sandbox tool on the detector's PATH, which must give an

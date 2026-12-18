@@ -7,11 +7,13 @@ import { createKernel, directBackend, fetchDistro, nodeFs } from 'unkernel';
 const vm = await createKernel({
   distro: await fetchDistro('debian'), memoryMiB: 1024, net: directBackend(),
 });
-// The guest has no deno or reverse-bin-caddy, which these subtests need.
+// The guest has no deno or reverse-bin-caddy, which these subtests need,
+// and no rungvx (REVERSE_BIN_TEST_NO_GVX).
 const allowedSkips = new Set([
-  'TestKindsServeHTTP/deno',
-  'TestKindsServeHTTP/static',
-  'TestKindsServeHTTP/explicit_on_a_stale_socket',
+  ...['unshare', 'landrun'].flatMap((m) => ['deno', 'static', 'explicit_on_a_stale_socket']
+    .map((s) => `TestKindsServeHTTP/${m}/${s}`)),
+  'TestKindsServeHTTP/gvx',
+  'TestGvxGuest',
 ]);
 
 // run runs script under sh as user (the image's default when undefined).
@@ -34,7 +36,7 @@ try {
     apt-get -qq install -y --no-install-recommends git python3 >/dev/null
   `) && await run(undefined, `
     cp /work/detector.test /work/landrun /tmp/
-    export PATH=/tmp:$PATH
+    export PATH=/tmp:$PATH REVERSE_BIN_TEST_NO_GVX=1
     exec /tmp/detector.test -test.v -test.count=1 -test.timeout=8m
   `);
   process.exitCode = ok ? 0 : 1;

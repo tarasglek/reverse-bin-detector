@@ -5,13 +5,26 @@ NOTES_MAX_WORDS ?= 100
 # Fixers rewrite the same files; never run targets in parallel.
 .NOTPARALLEL:
 
-.PHONY: landrun test test-guest static build check ci deps-check deps-latest modernize vulncheck release-notes
+.PHONY: landrun rungvx test test-guest static build check ci deps-check deps-latest modernize vulncheck release-notes
 
 # The landrun reverse-bin-hosting ships (packaging/runtime-versions.env).
 LANDRUN_VERSION = v0.2.0
 
 landrun:
 	go install github.com/zouuup/landrun/cmd/landrun@$(LANDRUN_VERSION)
+
+# The rungvx reverse-bin-hosting ships, checked against its release's
+# SHA256SUMS, into GOPATH/bin like landrun.
+GVX_VERSION = v0.41.10052026121400
+GVX_ARCH = $(subst x86_64,amd64,$(subst aarch64,arm64,$(shell uname -m)))
+GVX_TAR = rungvx-$(GVX_VERSION)-linux-$(GVX_ARCH).tar.gz
+rungvx:
+	rm -rf .rungvx && mkdir .rungvx
+	cd .rungvx && curl -fsSLO https://github.com/gfire-sigs/gvx/releases/download/$(GVX_VERSION)/$(GVX_TAR) && \
+		curl -fsSLO https://github.com/gfire-sigs/gvx/releases/download/$(GVX_VERSION)/SHA256SUMS && \
+		grep -x "[0-9a-f]*  $(GVX_TAR)" SHA256SUMS | sha256sum -c - && tar -xzf $(GVX_TAR)
+	install -m 0755 .rungvx/rungvx-$(GVX_VERSION)-linux-$(GVX_ARCH)/rungvx "$$(go env GOPATH)/bin/rungvx"
+	rm -rf .rungvx
 
 test:
 	go test -race ./...

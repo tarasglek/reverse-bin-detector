@@ -76,12 +76,122 @@ func buildBinary(t *testing.T, appsRoot string) (bin, rbssh string) {
 }
 
 // forEachIsolation runs f in a subtest per isolation mode.
-func forEachIsolation(t *testing.T, f func(t *testing.T)) {
-	for _, mode := range []string{isolateUnshare, isolateLandrun} {
+func forEachIsolation(t *testing.T, modes []string, f func(t *testing.T)) {
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			setIsolation(t, mode)
+			if mode == isolateGvx {
+				requireRungvx(t)
+			}
 			f(t)
 		})
+	}
+}
+
+// requireRungvx fails without rungvx, except where the runner says it has
+// none (unkernel: REVERSE_BIN_TEST_NO_GVX=1) and lists the skips it allows.
+func requireRungvx(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("rungvx"); err != nil {
+		if os.Getenv("REVERSE_BIN_TEST_NO_GVX") == "1" {
+			t.Skip("rungvx not installed")
+		}
+		t.Fatal("rungvx not installed: make rungvx")
+	}
+}
+
+// startApp plans dir with bin and starts the App as reverse_bin does, in a
+// process group of its own, until 200 from GET /. It returns the command and
+// an HTTP client dialing the app.
+func startApp(t *testing.T, bin, dir string) (*exec.Cmd, *http.Client) {
+	t.Helper()
+	out, err := exec.Command(bin, dir).Output()
+	var a App
+	if err == nil {
+		err = json.Unmarshal(out, &a)
+	}
+	if err != nil {
+		t.Fatalf("detector: %v\n%s", err, out)
+	}
+	cmd := exec.Command(a.Executable[0], a.Executable[1:]...)
+	cmd.Dir, cmd.Env, cmd.SysProcAttr = a.WorkingDirectory, a.Envs, &syscall.SysProcAttr{Setpgid: true}
+	var logs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	sock, _ := strings.CutPrefix(a.ReverseProxyTo, "unix/")
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "unix", sock)
+	}}}
+	if !waitFor(func() bool {
+		resp, err := client.Get("http://app/")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}) {
+		t.Fatalf("no 200 from %s; app output:\n%s", a.ReverseProxyTo, logs.String())
+	}
+	return cmd, client
+}
+
+// TestGvxGuest serves an app under isolation gvx and checks what its guest
+// gives it: data/ writable, absolute symlinks included (uv venvs), files
+// owned by the host user;
+// the app dir read-only; another app's dir absent; reverse-bin's SIGTERM
+// reaching the app's own handler; and no rungvx left once the supervisor is
+// SIGKILLed.
+func TestGvxGuest(t *testing.T) {
+	setIsolation(t, isolateGvx)
+	requireRungvx(t)
+	bin, _ := buildBinary(t, t.TempDir())
+	other := appDir(t, map[string]string{"index.html": "other\n"})
+	dir := appDir(t, map[string]string{"data/.keep": "", ".env": "REVERSE_BIN_COMMAND=exec python3 app.py\nOTHER=" + other + "\n", "app.py": `import http.server, os, signal, sys
+def stop(*_):
+    open("data/stopped", "w").close()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+if not os.path.lexists("data/link"):
+    os.symlink("/usr", "data/link")
+open("data/owned", "w").close()
+try:
+    open("src", "w")
+    src = "src-writable"
+except OSError:
+    src = "src-read-only"
+open("data/checks", "w").write(" ".join([os.readlink("data/link"), str(os.path.isdir("data/link/bin")), src, "other-seen" if os.path.exists(os.environ["OTHER"]) else "other-absent"]))
+http.server.ThreadingHTTPServer((os.environ["REVERSE_BIN_HOST"], int(os.environ["REVERSE_BIN_PORT"])), http.server.SimpleHTTPRequestHandler).serve_forever()
+`})
+	cmd, _ := startApp(t, bin, dir)
+	if got, err := os.ReadFile(filepath.Join(dir, "data/checks")); string(got) != "/usr True src-read-only other-absent" {
+		t.Errorf("guest checks = %q %v, want /usr True src-read-only other-absent", got, err)
+	}
+	if st, err := os.Stat(filepath.Join(dir, "data/owned")); err != nil || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		t.Errorf("data/owned not owned by the host user: %v", err)
+	}
+	// SIGTERM to the group, as reverse_bin stops apps: the app's handler runs.
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("app ignored SIGTERM")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data/stopped")); err != nil {
+		t.Errorf("the app's SIGTERM handler did not run: %v", err)
+	}
+
+	// The supervisor alone SIGKILLed (reverse_bin's last resort hits the
+	// group, which rungvx left): rungvx and the guest die with it.
+	cmd, _ = startApp(t, bin, dir)
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if !waitFor(func() bool { return exec.Command("pgrep", "-f", "rungvx run .*"+regexp.QuoteMeta(dir)).Run() != nil }) {
+		t.Fatal("rungvx survived its SIGKILLed supervisor")
 	}
 }
 
@@ -99,7 +209,9 @@ func waitFor(cond func() bool) bool {
 // TestKindsServeHTTP runs the App the detector emits for each kind, as
 // reverse_bin would (sandboxed, exact env, app dir), GETs / from its dial,
 // and stops it with SIGTERM.
-func TestKindsServeHTTP(t *testing.T) { forEachIsolation(t, kindsServeHTTP) }
+func TestKindsServeHTTP(t *testing.T) {
+	forEachIsolation(t, []string{isolateUnshare, isolateLandrun, isolateGvx}, kindsServeHTTP)
+}
 
 func kindsServeHTTP(t *testing.T) {
 	bin, _ := buildBinary(t, t.TempDir())
@@ -224,7 +336,10 @@ func kindsServeHTTP(t *testing.T) {
 // TestAsApp checks --as-app and --as-app-dev: the command runs in the app's
 // sandbox with exactly its env, source read-only (writable with -dev), data/
 // writable, the exit status kept, and no sandbox left after a hangup.
-func TestAsApp(t *testing.T) { forEachIsolation(t, asApp) }
+// gvx runs sessions as landrun does.
+func TestAsApp(t *testing.T) {
+	forEachIsolation(t, []string{isolateUnshare, isolateLandrun}, asApp)
+}
 
 func asApp(t *testing.T) {
 	bin, _ := buildBinary(t, t.TempDir())
@@ -289,7 +404,10 @@ func asApp(t *testing.T) {
 // TestRBSSH runs rb-ssh as sshd would: a one-shot command in the app's dev
 // sandbox with PATH compiled in, git push updating the checkout, refusals,
 // and the sandbox dying with its sshd parent.
-func TestRBSSH(t *testing.T) { forEachIsolation(t, rBSSH) }
+// gvx runs sessions as landrun does.
+func TestRBSSH(t *testing.T) {
+	forEachIsolation(t, []string{isolateUnshare, isolateLandrun}, rBSSH)
+}
 
 func rBSSH(t *testing.T) {
 	root := t.TempDir()

@@ -261,6 +261,17 @@ print(",".join(r))`
 	}
 }
 
+// stubRungvx puts a rungvx on PATH if there is none: plan only looks it up.
+func stubRungvx(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("rungvx"); err == nil {
+		return
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "rungvx"), "#!/bin/sh\nexit 1\n", 0o755)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
 // setIsolation makes plan and the linked detector (see buildBinary) read mode
 // from a test isolation file.
 func setIsolation(t *testing.T, mode string) {
@@ -277,7 +288,7 @@ func TestReadIsolation(t *testing.T) {
 	if mode, err := readIsolation(); mode != isolateUnshare || err != nil { // TestMain: no file
 		t.Errorf("no file: %q %v, want unshare", mode, err)
 	}
-	for content, want := range map[string]string{"unshare": isolateUnshare, " landrun": isolateLandrun, "": "", "Landrun": "", "gvx": "", "landrun unshare": ""} {
+	for content, want := range map[string]string{"unshare": isolateUnshare, " landrun": isolateLandrun, "gvx": isolateGvx, "": "", "Landrun": "", "gvisor": "", "landrun unshare": ""} {
 		t.Run(content, func(t *testing.T) {
 			setIsolation(t, content)
 			mode, err := readIsolation()
@@ -417,8 +428,9 @@ func TestPlanInvariants(t *testing.T) {
 		"bind all":            {"REVERSE_BIN_BIND_TCP=0-65535,\n", true},
 		"bind zero":           {"REVERSE_BIN_BIND_TCP=0\n", false},
 		"bind extra and zero": {"REVERSE_BIN_BIND_TCP=0,9229\n", false},
+		"gvx setting":         {"GVX_DEBUG_LOG=/tmp/x\n", true},
 	}
-	for _, mode := range []string{isolateUnshare, isolateLandrun} {
+	for _, mode := range []string{isolateUnshare, isolateLandrun, isolateGvx} {
 		for en, files := range entries {
 			for sn, s := range settings {
 				t.Run(mode+"/"+en+"/"+sn, func(t *testing.T) {
@@ -427,8 +439,11 @@ func TestPlanInvariants(t *testing.T) {
 					wantErr := s.mustErr || en == "none" ||
 						static && (sn == "tcp" || sn == "socket" || strings.Contains(sn, "bind extra")) ||
 						en == "deno" && strings.HasPrefix(sn, "socket")
+					if mode == isolateGvx {
+						stubRungvx(t)
+					}
 					fs := maps.Clone(files)
-					fs[".env"] += s.env
+					fs[".env"] += s.env + "SECRET=s3cr3t-value\n"
 					dir := appDir(t, fs)
 					setStaticRoot(t)
 					a, err := plan(context.Background(), dir, "", true, nil, false)
@@ -439,6 +454,18 @@ func TestPlanInvariants(t *testing.T) {
 						return
 					}
 					x := a.Executable
+					// gvx serves tenant code only; static apps run as under landrun.
+					guest := mode == isolateGvx && !static
+					var rungvx string
+					if guest {
+						rungvx = x[2]
+						// The detector supervises landrun running rungvx, all absolute.
+						if !filepath.IsAbs(x[0]) || x[1] != gvxSuperviseFlag || filepath.Base(x[2]) != "rungvx" || !filepath.IsAbs(x[2]) ||
+							filepath.Dir(x[3]) != filepath.Dir(strings.TrimPrefix(a.ReverseProxyTo, "unix/")) || x[4] != "--" {
+							t.Fatalf("not DETECTOR %s RUNGVX CTL --: %q", gvxSuperviseFlag, x)
+						}
+						x = x[5:]
+					}
 					if mode == isolateUnshare {
 						dash := slices.Index(x, "--")
 						// Own PID, IPC and UTS namespaces and /proc; killed with its parent.
@@ -449,11 +476,15 @@ func TestPlanInvariants(t *testing.T) {
 						x = x[dash+1:]
 					}
 					// landrun, absolute, runs the app's command; under unshare
-					// through the sh PID 1, under landrun alone directly.
+					// through the sh PID 1, under gvx in rungvx, else directly.
 					inner := x[slices.Index(x, "--")+1:]
 					sh := []string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}
-					if hasSh := len(inner) >= 4 && slices.Equal(inner[:4], sh); filepath.Base(x[0]) != "landrun" || !filepath.IsAbs(x[0]) || hasSh != (mode == isolateUnshare) {
-						t.Fatalf("not absolute landrun -- (sh PID 1 iff unshare) command: %q", a.Executable)
+					if hasSh := len(inner) >= 4 && slices.Equal(inner[:4], sh); filepath.Base(x[0]) != "landrun" || !filepath.IsAbs(x[0]) || hasSh != (mode == isolateUnshare) ||
+						guest != (len(inner) > 1 && inner[0] == rungvx && inner[1] == "run") {
+						t.Fatalf("not absolute landrun -- (sh PID 1 iff unshare, rungvx run iff gvx) command: %q", a.Executable)
+					}
+					if strings.Contains(strings.Join(a.Executable, " "), "s3cr3t-value") {
+						t.Errorf("an env value is in argv, which every host user can read: %q", a.Executable)
 					}
 					if slices.Contains(x, "--best-effort") {
 						t.Error("landrun may silently weaken the sandbox: --best-effort")
@@ -481,7 +512,7 @@ func TestPlanInvariants(t *testing.T) {
 						if _, port, err := net.SplitHostPort(a.ReverseProxyTo); err == nil {
 							want = append(want, port)
 						}
-						if v := appEnv(a)["REVERSE_BIN_BIND_TCP"]; v != "" {
+						if v := appEnv(a)["REVERSE_BIN_BIND_TCP"]; v != "" && !guest { // the guest's ports are its own
 							want = append(want, slices.DeleteFunc(strings.Split(v, ","), func(p string) bool { return p == "0" })...)
 						}
 					}

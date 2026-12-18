@@ -53,16 +53,19 @@ func isTerminal(fd int) bool {
 
 // superviseGroup runs argv in a process group of its own, kills the group
 // when argv exits, and exits with argv's status: without a PID namespace,
-// nothing else ends what the command left running. It forwards SIGINT and
-// SIGTERM to the group and SIGKILLs it on SIGHUP. rb-ssh's parent death
-// signal (dieWithParent) becomes SIGHUP, so a session that ends without a
-// PTY, by sshd's session process exiting, takes the group with it. A child
-// that calls setsid escapes; so does the group if the detector is SIGKILLed.
-func superviseGroup(path string, argv, env []string) error {
+// nothing else ends what the command left running. SIGINT and SIGTERM go to
+// stop; SIGHUP SIGKILLs the group. rb-ssh's parent death signal
+// (dieWithParent) becomes SIGHUP, so a session that ends without a PTY, by
+// sshd's session process exiting, takes the group with it. If the detector
+// is SIGKILLed, argv gets SIGKILL; its children, and any that call setsid,
+// escape.
+func superviseGroup(path string, argv, env []string, stop func(pgid int, sig syscall.Signal)) error {
 	hup, sigs := make(chan os.Signal, 1), make(chan os.Signal, 2)
 	signal.Notify(hup, syscall.SIGHUP)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	// Same thread as dieWithParent: it stays locked to the main goroutine.
+	// Death signals belong to threads: argv's to the one that forks it, and
+	// dieWithParent's to the one it locked (this goroutine, if it ran).
+	runtime.LockOSThread()
 	var death int32
 	if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, syscall.PR_GET_PDEATHSIG, uintptr(unsafe.Pointer(&death)), 0); errno != 0 {
 		return fmt.Errorf("%s: get parent death signal: %w", Name, errno)
@@ -75,20 +78,21 @@ func superviseGroup(path string, argv, env []string) error {
 	cmd := exec.Command(path)
 	cmd.Args, cmd.Env = argv, env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	pgid := cmd.Process.Pid
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
 	for {
 		select {
 		case <-hup:
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		case sig := <-sigs:
-			_ = syscall.Kill(-cmd.Process.Pid, sig.(syscall.Signal))
+			stop(pgid, sig.(syscall.Signal))
 		case <-done:
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			ws := cmd.ProcessState.Sys().(syscall.WaitStatus)
 			if ws.Signaled() {
 				os.Exit(128 + int(ws.Signal()))
@@ -97,3 +101,6 @@ func superviseGroup(path string, argv, env []string) error {
 		}
 	}
 }
+
+// killGroup is superviseGroup's stop for a plain command.
+func killGroup(pgid int, sig syscall.Signal) { _ = syscall.Kill(-pgid, sig) }

@@ -51,6 +51,10 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout io.Writer) error {
+	// Not a flag: only plans write this command line (gvxCommand).
+	if len(args) > 4 && args[0] == gvxSuperviseFlag && args[3] == "--" {
+		return superviseGvx(args[1], args[2], args[4:])
+	}
 	fs := flag.NewFlagSet("reverse-bin-detector", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	noSandbox := fs.Bool("no-runtime-sandbox", false, "tests only: plan without landrun")
@@ -109,7 +113,7 @@ func execAsApp(ctx context.Context, appDir, publicHost string, command []string,
 	// only stopped whole through its process group. With a terminal, the
 	// kernel hangs up the foreground group itself.
 	if a.isolation == isolateLandrun && !isTerminal(0) {
-		return superviseGroup(path, a.Executable, a.Envs)
+		return superviseGroup(path, a.Executable, a.Envs, killGroup)
 	}
 	return syscall.Exec(path, a.Executable, a.Envs)
 }
