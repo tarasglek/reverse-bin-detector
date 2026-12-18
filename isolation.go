@@ -62,7 +62,7 @@ const gvxGuestSocket = "/run/reverse-bin/app.sock"
 // cannot create sockets or fifos in data/. Env passes by
 // name. The guest's own network stack serves publish (unix:HOST:GUEST) on
 // socketDir/app.sock; socketDir/ctl.sock controls it (superviseGvx).
-func gvxCommand(rungvx, appDir, socketDir string, data bool, names []string, publish string, command []string) ([]string, error) {
+func gvxCommand(rungvx, appDir, socketDir, cache string, data bool, names []string, publish string, command []string) ([]string, error) {
 	sh, err := filepath.EvalSymlinks("/bin/sh")
 	if err != nil {
 		return nil, err
@@ -71,7 +71,7 @@ func gvxCommand(rungvx, appDir, socketDir string, data bool, names []string, pub
 	ro := ",readonly,symlinks=host,perms=host"
 	// Not privileged: no raw sockets, no setuid in the guest. The control
 	// socket only stops the guest.
-	argv := []string{rungvx, "run", "-cache-dir", filepath.Join(socketDir, "cache"), "--host-ca-certs", "--user=host",
+	argv := []string{rungvx, "run", "-cache-dir", cache, "--host-ca-certs", "--user=host",
 		"--privileged=false", "-control-disable", "exec"}
 	for _, d := range append(hostDirs("/usr", "/lib", "/lib64", "/etc/alternatives"), appDir) {
 		argv = append(argv, "--mount", "type=bind,src="+d+",dst="+d+ro)

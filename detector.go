@@ -249,8 +249,19 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 			if rungvx, err = absLookPath("rungvx"); err != nil {
 				return App{}, err
 			}
+			// rungvx maps executables from its cache: not on /run, which
+			// is noexec. The service user's cache, out of the guest's reach.
+			userCache, err := os.UserCacheDir()
+			if err != nil {
+				return App{}, err
+			}
+			cache, err := privateAppDir(filepath.Join(userCache, "reverse-bin", "gvx"), appDir)
+			if err != nil {
+				return App{}, err
+			}
+			p.readWrite = append(p.readWrite, cache)
 			data, err := os.Stat(filepath.Join(appDir, "data")) // RuntimePolicy refused a symlink
-			if command, err = gvxCommand(rungvx, appDir, socketDir, err == nil && data.IsDir(), names, publish, command); err != nil {
+			if command, err = gvxCommand(rungvx, appDir, socketDir, cache, err == nil && data.IsDir(), names, publish, command); err != nil {
 				return App{}, err
 			}
 		}
@@ -294,8 +305,13 @@ func selfPath() (string, error) {
 // appSocketDir returns a private directory of the app's own under staticRoot
 // for sockets the sandbox serves.
 func appSocketDir(appDir string) (string, error) {
+	return privateAppDir(staticRoot, appDir)
+}
+
+// privateAppDir creates root/app-HASH, the app's own 0700 directory.
+func privateAppDir(root, appDir string) (string, error) {
 	sum := sha256.Sum256([]byte(filepath.Clean(appDir)))
-	dir := filepath.Join(staticRoot, "app-"+hex.EncodeToString(sum[:])[:16])
+	dir := filepath.Join(root, "app-"+hex.EncodeToString(sum[:])[:16])
 	return dir, os.MkdirAll(dir, 0o700)
 }
 

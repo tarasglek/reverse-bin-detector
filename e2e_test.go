@@ -40,7 +40,15 @@ func TestMain(m *testing.M) {
 	// The host's own isolation file never decides a test: no file, unshare,
 	// unless a test sets one (setIsolation).
 	isolationFile = "/nonexistent/reverse-bin/isolation"
-	os.Exit(m.Run())
+	// gvx caches go to the user's cache dir; not the real one.
+	cache, err := os.MkdirTemp("", "detector-test-cache")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_CACHE_HOME", cache)
+	code := m.Run()
+	os.RemoveAll(cache)
+	os.Exit(code)
 }
 
 // linkDetector links this test binary as reverse-bin-detector and rb-ssh,

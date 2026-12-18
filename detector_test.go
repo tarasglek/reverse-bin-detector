@@ -465,6 +465,11 @@ func TestPlanInvariants(t *testing.T) {
 							t.Fatalf("not DETECTOR %s RUNGVX CTL --: %q", gvxSuperviseFlag, x)
 						}
 						x = x[5:]
+						// rungvx maps executables from its cache: never on
+						// the sockets' root (/run is noexec).
+						if c := x[slices.Index(x, "-cache-dir")+1]; strings.HasPrefix(c, staticRoot) {
+							t.Errorf("rungvx cache %s under %s", c, staticRoot)
+						}
 					}
 					if mode == isolateUnshare {
 						dash := slices.Index(x, "--")
