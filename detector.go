@@ -33,6 +33,7 @@ type App struct {
 	HealthMethod     string   `json:"health_method,omitempty"`
 	HealthPath       string   `json:"health_path,omitempty"`
 	HealthStatus     int      `json:"health_status,omitempty"`
+	isolation        string   // the host's mode, if sandboxed
 }
 
 // Keys an app sets in .env or secrets.enc.json. Any other REVERSE_BIN_* key
@@ -77,10 +78,16 @@ var preSandboxEnv = []string{
 // plan builds the App for appDir. A non-nil command replaces the app's own
 // (--as-app); writable makes the source writable (--as-app-dev).
 func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, command []string, writable bool) (App, error) {
+	isolation := ""
 	if sandboxed {
 		if err := RequireLandlock(); err != nil {
 			return App{}, err
 		}
+		mode, err := readIsolation()
+		if err != nil {
+			return App{}, err
+		}
+		isolation = mode
 	}
 	env, err := loadEnv(ctx, appDir, sandboxed)
 	if err != nil {
@@ -208,28 +215,42 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		if k != staticApp && !asApp {
 			p.bindTCP = append([]string{"0"}, bindTCP...)
 		}
-		// sh, not the app, is PID 1 of the namespace: PID 1 ignores signals it
-		// has no handler for, so most apps would never see reverse-bin's SIGTERM.
-		command = append([]string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}, command...)
 		// Absolute paths, resolved with the detector's PATH: the command runs
 		// with the app's env, and unshare would find landrun through the app's
 		// PATH, letting an app substitute its own and run unsandboxed.
-		unshare, err := exec.LookPath("unshare")
+		landrun, err := absLookPath("landrun")
 		if err != nil {
 			return App{}, err
 		}
-		landrun, err := exec.LookPath("landrun")
-		if err != nil {
-			return App{}, err
+		if isolation == isolateUnshare {
+			// sh, not the app, is PID 1 of the namespace: PID 1 ignores
+			// signals it has no handler for, so most apps would never see
+			// reverse-bin's SIGTERM. Under landrun alone the app is
+			// reverse-bin's process group leader and gets them itself.
+			command = append([]string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}, command...)
 		}
-		if !filepath.IsAbs(unshare) || !filepath.IsAbs(landrun) {
-			return App{}, fmt.Errorf("sandbox tools must resolve to absolute paths: %s %s", unshare, landrun)
+		a.Executable = Command(p, names, command)
+		a.Executable[0] = landrun
+		if isolation == isolateUnshare {
+			unshare, err := absLookPath("unshare")
+			if err != nil {
+				return App{}, err
+			}
+			a.Executable = wrapPIDNamespace(unshare, a.Executable)
 		}
-		argv := Command(p, names, command)
-		argv[0] = landrun
-		a.Executable = wrapPIDNamespace(unshare, argv)
+		a.isolation = isolation
 	}
 	return a, nil
+}
+
+// absLookPath finds a sandbox tool on the detector's PATH, which must give an
+// absolute path.
+func absLookPath(name string) (string, error) {
+	path, err := exec.LookPath(name)
+	if err == nil && !filepath.IsAbs(path) {
+		err = fmt.Errorf("sandbox tools must resolve to absolute paths: %s", path)
+	}
+	return path, err
 }
 
 func wrapPIDNamespace(unshare string, command []string) []string {

@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			panic(err)
 		}
-		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath, "sshAgeKeyFile": &sshAgeKeyFile}
+		vars := map[string]*string{"version": &version, "staticRoot": &staticRoot, "sshAppsRoot": &sshAppsRoot, "sshPath": &sshPath, "sshAgeKeyFile": &sshAgeKeyFile, "isolationFile": &isolationFile}
 		for line := range strings.Lines(string(data)) {
 			k, v, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
 			*vars[k] = v
@@ -37,6 +37,9 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
+	// The host's own isolation file never decides a test: no file, unshare,
+	// unless a test sets one (setIsolation).
+	isolationFile = "/nonexistent/reverse-bin/isolation"
 	os.Exit(m.Run())
 }
 
@@ -69,7 +72,17 @@ func linkDetector(t *testing.T, vars map[string]string) (bin, rbssh string) {
 func buildBinary(t *testing.T, appsRoot string) (bin, rbssh string) {
 	t.Helper()
 	requireLandrun(t)
-	return linkDetector(t, map[string]string{"staticRoot": t.TempDir(), "sshAppsRoot": appsRoot, "sshPath": os.Getenv("PATH")})
+	return linkDetector(t, map[string]string{"staticRoot": t.TempDir(), "sshAppsRoot": appsRoot, "sshPath": os.Getenv("PATH"), "isolationFile": isolationFile})
+}
+
+// forEachIsolation runs f in a subtest per isolation mode.
+func forEachIsolation(t *testing.T, f func(t *testing.T)) {
+	for _, mode := range []string{isolateUnshare, isolateLandrun} {
+		t.Run(mode, func(t *testing.T) {
+			setIsolation(t, mode)
+			f(t)
+		})
+	}
 }
 
 // waitFor polls cond for up to 30s: servers and sandboxes start
@@ -86,7 +99,9 @@ func waitFor(cond func() bool) bool {
 // TestKindsServeHTTP runs the App the detector emits for each kind, as
 // reverse_bin would (sandboxed, exact env, app dir), GETs / from its dial,
 // and stops it with SIGTERM.
-func TestKindsServeHTTP(t *testing.T) {
+func TestKindsServeHTTP(t *testing.T) { forEachIsolation(t, kindsServeHTTP) }
+
+func kindsServeHTTP(t *testing.T) {
 	bin, _ := buildBinary(t, t.TempDir())
 	if _, err := os.Stat("/usr/lib/reverse-bin/deno"); err == nil {
 		t.Setenv("PATH", os.Getenv("PATH")+":/usr/lib/reverse-bin") // its deno, not its landrun
@@ -209,7 +224,9 @@ func TestKindsServeHTTP(t *testing.T) {
 // TestAsApp checks --as-app and --as-app-dev: the command runs in the app's
 // sandbox with exactly its env, source read-only (writable with -dev), data/
 // writable, the exit status kept, and no sandbox left after a hangup.
-func TestAsApp(t *testing.T) {
+func TestAsApp(t *testing.T) { forEachIsolation(t, asApp) }
+
+func asApp(t *testing.T) {
 	bin, _ := buildBinary(t, t.TempDir())
 	app := func() string {
 		return appDir(t, map[string]string{"main.ts": "", "data/.keep": "", ".env": "CUSTOM=secret\n"})
@@ -242,6 +259,16 @@ func TestAsApp(t *testing.T) {
 	if out, err := run("--as-app", dir, "cat", filepath.Join(app(), ".env")); err == nil {
 		t.Errorf("--as-app read another app's .env: %q", out)
 	}
+	// A command's background child ends with the command, as with unshare's
+	// PID 1 exit.
+	bg := fmt.Sprintf("3601.%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = exec.Command("pkill", "-KILL", "-f", "^sleep "+regexp.QuoteMeta(bg)+"$").Run() })
+	if out, err := run("--as-app", app(), "sh", "-c", "sleep "+bg+" & echo started"); err != nil || out != "started\n" {
+		t.Fatalf("background child: %q %v", out, err)
+	}
+	if !waitFor(func() bool { return exec.Command("pgrep", "-f", "^sleep "+regexp.QuoteMeta(bg)+"$").Run() != nil }) {
+		t.Error("background child outlived its --as-app command")
+	}
 	// A unique sleep duration identifies this test's sandboxed process.
 	pattern := "^sleep " + regexp.QuoteMeta(fmt.Sprintf("3600.%06d", os.Getpid())) + "$"
 	t.Cleanup(func() { _ = exec.Command("pkill", "-KILL", "-f", pattern).Run() })
@@ -262,7 +289,9 @@ func TestAsApp(t *testing.T) {
 // TestRBSSH runs rb-ssh as sshd would: a one-shot command in the app's dev
 // sandbox with PATH compiled in, git push updating the checkout, refusals,
 // and the sandbox dying with its sshd parent.
-func TestRBSSH(t *testing.T) {
+func TestRBSSH(t *testing.T) { forEachIsolation(t, rBSSH) }
+
+func rBSSH(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "todo")
 	writeFile(t, filepath.Join(dir, "main.ts"), "", 0o644)

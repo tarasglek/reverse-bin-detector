@@ -261,6 +261,33 @@ print(",".join(r))`
 	}
 }
 
+// setIsolation makes plan and the linked detector (see buildBinary) read mode
+// from a test isolation file.
+func setIsolation(t *testing.T, mode string) {
+	t.Helper()
+	old := isolationFile
+	isolationFile = filepath.Join(t.TempDir(), "isolation")
+	writeFile(t, isolationFile, mode+"\n", 0o644)
+	t.Cleanup(func() { isolationFile = old })
+}
+
+// TestReadIsolation: no file means unshare; the file names one mode; any
+// other content (empty, a typo, a mode this build lacks) fails closed.
+func TestReadIsolation(t *testing.T) {
+	if mode, err := readIsolation(); mode != isolateUnshare || err != nil { // TestMain: no file
+		t.Errorf("no file: %q %v, want unshare", mode, err)
+	}
+	for content, want := range map[string]string{"unshare": isolateUnshare, " landrun": isolateLandrun, "": "", "Landrun": "", "gvx": "", "landrun unshare": ""} {
+		t.Run(content, func(t *testing.T) {
+			setIsolation(t, content)
+			mode, err := readIsolation()
+			if mode != want || (err != nil) != (want == "") {
+				t.Errorf("%q: %q %v, want %q", content, mode, err, want)
+			}
+		})
+	}
+}
+
 func requireLandrun(t *testing.T) string {
 	t.Helper()
 	path, err := exec.LookPath("landrun")
@@ -391,76 +418,84 @@ func TestPlanInvariants(t *testing.T) {
 		"bind zero":           {"REVERSE_BIN_BIND_TCP=0\n", false},
 		"bind extra and zero": {"REVERSE_BIN_BIND_TCP=0,9229\n", false},
 	}
-	for en, files := range entries {
-		for sn, s := range settings {
-			t.Run(en+"/"+sn, func(t *testing.T) {
-				static := en == "static" || en == "dist"
-				wantErr := s.mustErr || en == "none" ||
-					static && (sn == "tcp" || sn == "socket" || strings.Contains(sn, "bind extra")) ||
-					en == "deno" && strings.HasPrefix(sn, "socket")
-				fs := maps.Clone(files)
-				fs[".env"] += s.env
-				dir := appDir(t, fs)
-				setStaticRoot(t)
-				a, err := plan(context.Background(), dir, "", true, nil, false)
-				if (err != nil) != wantErr {
-					t.Fatalf("err = %v, want error: %v", err, wantErr)
-				}
-				if err != nil {
-					return
-				}
-				x := a.Executable
-				dash := slices.Index(x, "--")
-				// Own PID, IPC and UTS namespaces and /proc; killed with its parent.
-				ns := []string{"--map-current-user", "--pid", "--fork", "--mount-proc", "--ipc", "--uts", "--kill-child"}
-				if filepath.Base(x[0]) != "unshare" || !filepath.IsAbs(x[0]) || !slices.Equal(x[1:dash], ns) ||
-					filepath.Base(x[dash+1]) != "landrun" || !filepath.IsAbs(x[dash+1]) {
-					t.Fatalf("not absolute unshare %q -- absolute landrun: %q", ns, x)
-				}
-				inner := x[dash+1+slices.Index(x[dash+1:], "--")+1:]
-				if !slices.Equal(inner[:4], []string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}) {
-					t.Errorf("landrun does not run the sh PID 1 first: %q", inner)
-				}
-				if slices.Contains(x, "--best-effort") {
-					t.Error("landrun may silently weaken the sandbox: --best-effort")
-				}
-				if static && slices.Contains(x, "--unrestricted-network") {
-					t.Error("static app has network access")
-				}
-				if path, ok := strings.CutPrefix(a.ReverseProxyTo, "unix/"); ok {
-					in := func(root string) bool { r, err := filepath.Rel(root, path); return err == nil && filepath.IsLocal(r) }
-					if !in(dir) && !in(staticRoot) {
-						t.Errorf("socket %s outside the app dir and static root", path)
+	for _, mode := range []string{isolateUnshare, isolateLandrun} {
+		for en, files := range entries {
+			for sn, s := range settings {
+				t.Run(mode+"/"+en+"/"+sn, func(t *testing.T) {
+					setIsolation(t, mode)
+					static := en == "static" || en == "dist"
+					wantErr := s.mustErr || en == "none" ||
+						static && (sn == "tcp" || sn == "socket" || strings.Contains(sn, "bind extra")) ||
+						en == "deno" && strings.HasPrefix(sn, "socket")
+					fs := maps.Clone(files)
+					fs[".env"] += s.env
+					dir := appDir(t, fs)
+					setStaticRoot(t)
+					a, err := plan(context.Background(), dir, "", true, nil, false)
+					if (err != nil) != wantErr {
+						t.Fatalf("err = %v, want error: %v", err, wantErr)
 					}
-				} else if host, _, err := net.SplitHostPort(a.ReverseProxyTo); err != nil || !net.ParseIP(host).IsLoopback() {
-					t.Errorf("dials %q, want loopback", a.ReverseProxyTo)
-				}
-				var binds []string
-				for i, arg := range x {
-					if arg == "--bind-tcp" {
-						binds = append(binds, x[i+1])
+					if err != nil {
+						return
 					}
-				}
-				var want []string
-				if !static {
-					want = []string{"0"}
-					if _, port, err := net.SplitHostPort(a.ReverseProxyTo); err == nil {
-						want = append(want, port)
+					x := a.Executable
+					if mode == isolateUnshare {
+						dash := slices.Index(x, "--")
+						// Own PID, IPC and UTS namespaces and /proc; killed with its parent.
+						ns := []string{"--map-current-user", "--pid", "--fork", "--mount-proc", "--ipc", "--uts", "--kill-child"}
+						if filepath.Base(x[0]) != "unshare" || !filepath.IsAbs(x[0]) || !slices.Equal(x[1:dash], ns) {
+							t.Fatalf("not absolute unshare %q --: %q", ns, x)
+						}
+						x = x[dash+1:]
 					}
-					if v := appEnv(a)["REVERSE_BIN_BIND_TCP"]; v != "" {
-						want = append(want, slices.DeleteFunc(strings.Split(v, ","), func(p string) bool { return p == "0" })...)
+					// landrun, absolute, runs the app's command; under unshare
+					// through the sh PID 1, under landrun alone directly.
+					inner := x[slices.Index(x, "--")+1:]
+					sh := []string{"/bin/sh", "-c", `"$@"; exit $?`, "sh"}
+					if hasSh := len(inner) >= 4 && slices.Equal(inner[:4], sh); filepath.Base(x[0]) != "landrun" || !filepath.IsAbs(x[0]) || hasSh != (mode == isolateUnshare) {
+						t.Fatalf("not absolute landrun -- (sh PID 1 iff unshare) command: %q", a.Executable)
 					}
-				}
-				if !slices.Equal(binds, want) {
-					t.Errorf("binds %q, want %q", binds, want)
-				}
-				if slices.Contains(x, "--restrict-bind-tcp") {
-					t.Error("--restrict-bind-tcp: every network app has a --bind-tcp, and a static app no network")
-				}
-				if sn == "health" && (a.HealthMethod != "GET" || a.HealthPath != "/h" || a.HealthStatus != 2) {
-					t.Errorf("health = %s %s %d, want GET /h 2", a.HealthMethod, a.HealthPath, a.HealthStatus)
-				}
-			})
+					if slices.Contains(x, "--best-effort") {
+						t.Error("landrun may silently weaken the sandbox: --best-effort")
+					}
+					if static && slices.Contains(x, "--unrestricted-network") {
+						t.Error("static app has network access")
+					}
+					if path, ok := strings.CutPrefix(a.ReverseProxyTo, "unix/"); ok {
+						in := func(root string) bool { r, err := filepath.Rel(root, path); return err == nil && filepath.IsLocal(r) }
+						if !in(dir) && !in(staticRoot) {
+							t.Errorf("socket %s outside the app dir and static root", path)
+						}
+					} else if host, _, err := net.SplitHostPort(a.ReverseProxyTo); err != nil || !net.ParseIP(host).IsLoopback() {
+						t.Errorf("dials %q, want loopback", a.ReverseProxyTo)
+					}
+					var binds []string
+					for i, arg := range x {
+						if arg == "--bind-tcp" {
+							binds = append(binds, x[i+1])
+						}
+					}
+					var want []string
+					if !static {
+						want = []string{"0"}
+						if _, port, err := net.SplitHostPort(a.ReverseProxyTo); err == nil {
+							want = append(want, port)
+						}
+						if v := appEnv(a)["REVERSE_BIN_BIND_TCP"]; v != "" {
+							want = append(want, slices.DeleteFunc(strings.Split(v, ","), func(p string) bool { return p == "0" })...)
+						}
+					}
+					if !slices.Equal(binds, want) {
+						t.Errorf("binds %q, want %q", binds, want)
+					}
+					if slices.Contains(x, "--restrict-bind-tcp") {
+						t.Error("--restrict-bind-tcp: every network app has a --bind-tcp, and a static app no network")
+					}
+					if sn == "health" && (a.HealthMethod != "GET" || a.HealthPath != "/h" || a.HealthStatus != 2) {
+						t.Errorf("health = %s %s %d, want GET /h 2", a.HealthMethod, a.HealthPath, a.HealthStatus)
+					}
+				})
+			}
 		}
 	}
 }

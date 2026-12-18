@@ -25,6 +25,7 @@ var (
 	sshAppsRoot   = "/var/lib/reverse-bin/apps"
 	sshPath       = "/usr/lib/reverse-bin:/usr/bin:/bin"
 	sshAgeKeyFile = "/var/lib/reverse-bin/keys/age.key"
+	isolationFile = "/etc/reverse-bin/isolation"
 )
 
 const usage = `usage: reverse-bin-detector [--public-host=HOST] APP_DIR
@@ -103,6 +104,12 @@ func execAsApp(ctx context.Context, appDir, publicHost string, command []string,
 	}
 	if err := os.Chdir(a.WorkingDirectory); err != nil {
 		return err
+	}
+	// Without unshare --kill-child, a command whose children outlive it is
+	// only stopped whole through its process group. With a terminal, the
+	// kernel hangs up the foreground group itself.
+	if a.isolation == isolateLandrun && !isTerminal(0) {
+		return superviseGroup(path, a.Executable, a.Envs)
 	}
 	return syscall.Exec(path, a.Executable, a.Envs)
 }

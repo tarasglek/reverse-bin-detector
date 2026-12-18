@@ -38,6 +38,15 @@ Any other `REVERSE_BIN_*` key is an error.
 
 `unshare --pid --kill-child` (descendants die with the app) around [landrun](https://github.com/zouuup/landrun), with `sh` as the namespace's PID 1 so the app itself gets SIGTERM (PID 1 ignores signals it has no handler for): the app dir read-only and executable, `data/` writable, network allowed except for static apps. An app binds its own TCP port, any port the kernel picks (`bind` to port 0), and `REVERSE_BIN_BIND_TCP`, so its code cannot choose another app's port or Caddy's. Landlock does not govern autobind: `listen()` without `bind()` always gets a kernel-picked port, on every interface; the rule stops an app choosing a port, nothing more. The rule confines the running app, not its owner: `.env` chooses the ports, and `--as-app` commands bind freely. It connects only to unix sockets in its app dir and the resolver's. Requires kernel Landlock ABI ≥ 11 (Linux 7.3+); the detector refuses to plan without it. landrun runs strict. `unshare` and `landrun` are absolute and start with the app's env, so the variables glibc distrusts in setuid programs (`LD_*`, `GLIBC_TUNABLES`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `MALLOC_TRACE`, …) are refused there; set them in the launch command. `TMPDIR`, `TZDIR`, the resolver's options and the malloc tunables are allowed: nothing before the sandbox acts on them harmfully. App files are read through `os.Root`, so a symlink out of the app dir is an error; sops runs under landrun with no network. `--as-app-dev` makes the source writable.
 
+Isolation is chosen per host in `/etc/reverse-bin/isolation`, one word; no file means `unshare`, anything else is refused:
+
+| Word | Runs | Needs | Gives up |
+|---|---|---|---|
+| `unshare` | unshare → landrun → sh → app (above) | unprivileged user namespaces | — |
+| `landrun` | landrun → app | Landlock only | own PID/IPC namespaces: apps see each other's processes and share SysV IPC; a child that calls `setsid` escapes the stop |
+
+Under `landrun`, reverse-bin stops the app through its process group (caddy-reverse-bin starts it with `Setpgid` and signals `-pgid`). An `--as-app`/rb-ssh command without a terminal runs in a group of its own, which the detector kills when the command exits or the detector's parent does; if the detector itself is SIGKILLed, the group lives on. With a terminal nothing is supervised: a hangup is a SIGHUP to the foreground group only, so `nohup`, `disown` or an ignored SIGHUP outlive the session.
+
 ## Per-app SSH: `rb-ssh`
 
 Invoked as `rb-ssh`, the detector maps an SSH key to an app and runs the session in its `--as-app-dev` sandbox. Each `authorized_keys` line names its app:
