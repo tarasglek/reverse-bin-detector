@@ -83,7 +83,7 @@ func gvxCommand(rungvx, appDir, socketDir, cache string, data bool, names []stri
 		argv = append(argv, "--mount", "type=bind,src="+d+",dst="+d+",symlinks=host,perms=host")
 	}
 	// gvx writes the rest of /etc (passwd, hosts, resolv.conf, CA bundle).
-	for _, f := range []string{"/etc/localtime", "/etc/mime.types"} {
+	for _, f := range []string{"/etc/localtime", "/etc/timezone", "/etc/mime.types"} {
 		if target, err := filepath.EvalSymlinks(f); err == nil {
 			argv = append(argv, "-v", target+":"+f+":ro")
 		}
