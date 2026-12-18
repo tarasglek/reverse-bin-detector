@@ -429,6 +429,7 @@ func TestPlanInvariants(t *testing.T) {
 		"bind zero":           {"REVERSE_BIN_BIND_TCP=0\n", false},
 		"bind extra and zero": {"REVERSE_BIN_BIND_TCP=0,9229\n", false},
 		"gvx setting":         {"GVX_DEBUG_LOG=/tmp/x\n", true},
+		"socket repeated":     {"SOCKET_PATH=data/s.sock\nNITRO_UNIX_SOCKET=data/s.sock\n", false},
 	}
 	for _, mode := range []string{isolateUnshare, isolateLandrun, isolateGvx} {
 		for en, files := range entries {
@@ -436,8 +437,9 @@ func TestPlanInvariants(t *testing.T) {
 				t.Run(mode+"/"+en+"/"+sn, func(t *testing.T) {
 					setIsolation(t, mode)
 					static := en == "static" || en == "dist"
-					wantErr := s.mustErr || en == "none" ||
-						static && (sn == "tcp" || sn == "socket" || strings.Contains(sn, "bind extra")) ||
+					// gvx moves the socket, so a second key naming it would be stale.
+					wantErr := s.mustErr || en == "none" || sn == "socket repeated" && mode == isolateGvx ||
+						static && (sn == "tcp" || strings.HasPrefix(sn, "socket") || strings.Contains(sn, "bind extra")) ||
 						en == "deno" && strings.HasPrefix(sn, "socket")
 					if mode == isolateGvx {
 						stubRungvx(t)

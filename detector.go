@@ -106,7 +106,7 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		// rungvx reads these (volume dir, debug log, control socket) outside
 		// the guest, under gvx isolation.
 		if strings.HasPrefix(k, "GVX_") {
-			return App{}, fmt.Errorf("%s would configure the gvx sandbox; set it in the launch command instead", k)
+			return App{}, fmt.Errorf("%s would configure the gvx sandbox; not supported", k)
 		}
 	}
 	if err := setPublicHost(env, publicHost); err != nil {
@@ -174,6 +174,13 @@ func plan(ctx context.Context, appDir, publicHost string, sandboxed bool, comman
 		}
 		a.ReverseProxyTo = "unix/" + path
 		if gvx {
+			// Another key naming the same path would still point the app
+			// at data/, where the guest cannot listen.
+			for name, v := range env {
+				if name != KeySocketPath && (v == rel || v == path) {
+					return App{}, fmt.Errorf("%s repeats %s, which gvx moves; use \"$%s\" in %s", name, KeySocketPath, KeySocketPath, KeyReverseBinCommand)
+				}
+			}
 			env[KeySocketPath], publish = gvxGuestSocket, "unix:"+gvxGuestSocket
 		}
 		// Removed inside the launched command: after reverse-bin's
